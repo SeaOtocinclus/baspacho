@@ -8,6 +8,7 @@
 #pragma once
 
 #include <Eigen/Geometry>
+#include <string>
 #include "baspacho/baspacho/SparseStructure.h"
 
 namespace BaSpaCho {
@@ -31,6 +32,11 @@ struct EliminationTree {
   // build the tree for processing
   void buildTree();
 
+  // as buildTree, but only computes the elimination tree and the row counts of the columns of L
+  // (in O(nnz(A) * alpha), Gilbert-Ng-Peyton), without the structure of L. The merges are then
+  // decided by relaxed amalgamation (see computeMergesFast)
+  void buildTreeFast();
+
   // executed the processing
   void processTree(bool detectSparseElimRanges, const std::vector<int64_t>& noCrossPoints = {},
                    bool findOnlyElims = false);
@@ -50,13 +56,39 @@ struct EliminationTree {
   // internal (called by processTree)
   void computeMerges();
 
+  // internal (called by processTree, after buildTreeFast)
+  void computeMergesFast();
+
+  bool fastSymbolic = false;         // set by buildTreeFast
+  bool fundamentalOnly = false;      // computeMergesFast: only merges adding no zeros...
+  double fundamentalMaxSize = 1e30;  // ... and only up to this size (scalar columns)
+
+  // how the merges are chosen by processTree. Auto: Optimized after buildTreeFast, Greedy after
+  // buildTree. Relaxed: relaxed amalgamation (computeMergesFast). Greedy: computeMerges, greedy
+  // on an estimate of the merge's effect on the two nodes. Optimized: computeMergesOptimized
+  enum MergeMode { MergeAuto, MergeRelaxed, MergeGreedy, MergeOptimized };
+  MergeMode mergeMode = MergeAuto;
+  double optimizedCost = -1;  // set by computeMergesOptimized: estimated time of the factor
+
+  // merges minimizing the factor time estimated by the computation model with the exact cost of
+  // the operations (MergeOptimizer, steepest descent) from the (capped) fundamental and from the
+  // relaxed supernodes, keeping the better result
+  void computeMergesOptimized();
+
+  // span-level partition of computeMergesFast (fundamental: only fill-free merges, up to a size)
+  std::vector<int64_t> partitionFast(bool fundamental, double fundamentalCap);
+
   // internal (called by processTree)
   void collapseMergePointers();
+
+  // internal: the node `p` was merged into (following mergeWith, with path compression)
+  int64_t mergedRoot(int64_t p);
 
   // init data
   std::vector<int64_t> paramSize;
   const SparseStructure& ss;  // input
-  const ComputationModel& compMod;
+  const ComputationModel& compMod;     // the given model, or model_OpenBlas_i7_1185g7
+  const ComputationModel& optCompMod;  // (computeMergesOptimized) or model_..._nonneg
 
   // generated data, buildTree
   std::vector<int64_t> parent;
@@ -84,6 +116,7 @@ struct EliminationTree {
   std::vector<int64_t> sparseElimRanges;
   std::vector<std::tuple<int64_t, int64_t, int64_t>> unmergedHeightNode;
   std::vector<bool> forbidMerge;
+  std::vector<bool> isSparseElim;
   std::vector<int64_t> numMergedNodes;
   std::vector<int64_t> mergeWith;
   int64_t numMerges;

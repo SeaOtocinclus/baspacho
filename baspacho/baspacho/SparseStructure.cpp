@@ -16,6 +16,10 @@
 
 #include <dispenso/parallel_for.h>
 #include <algorithm>
+#include <cstdint>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #include "baspacho/baspacho/DebugMacros.h"
 #include "baspacho/baspacho/Utils.h"
 
@@ -160,6 +164,16 @@ SparseStructure SparseStructure::symmetricPermutation(const std::vector<int64_t>
   return retv;
 }
 
+static inline int64_t countTrailingZeros(uint64_t x) {  // x != 0
+#if defined(_MSC_VER)
+  unsigned long i;
+  _BitScanForward64(&i, x);
+  return i;
+#else
+  return __builtin_ctzll(x);
+#endif
+}
+
 SparseStructure SparseStructure::addIndependentEliminationFill(int64_t elimStart, int64_t elimEnd,
                                                                bool sortIdx) const {
   int64_t ord = order();
@@ -176,26 +190,80 @@ SparseStructure SparseStructure::addIndependentEliminationFill(int64_t elimStart
   // elimRows[elimPtrs[i - elimStart]...] are the rows having an entry in column i,
   // sorted because rows are visited in increasing order.
   int64_t numElim = elimEnd - elimStart;
-  vector<int64_t> elimPtrs(numElim + 1, 0);
+  vector<int64_t> elimPtrs(numElim + 1, 0), lastRow(numElim, -1);  // lastRow: skip duplicates
   for (int64_t k = elimEnd; k < ord; k++) {
     for (int64_t q = ptrs[k], qEnd = ptrs[k + 1]; q < qEnd; q++) {
       int64_t i = inds[q];
-      if (i >= elimStart && i < elimEnd) {
+      if (i >= elimStart && i < elimEnd && lastRow[i - elimStart] != k) {
+        lastRow[i - elimStart] = k;
         elimPtrs[i - elimStart]++;
       }
     }
   }
   int64_t numElimEntries = cumSumVec(elimPtrs);
   vector<int64_t> elimRows(numElimEntries);
+  lastRow.assign(numElim, -1);
   for (int64_t k = elimEnd; k < ord; k++) {
     for (int64_t q = ptrs[k], qEnd = ptrs[k + 1]; q < qEnd; q++) {
       int64_t i = inds[q];
-      if (i >= elimStart && i < elimEnd) {
+      if (i >= elimStart && i < elimEnd && lastRow[i - elimStart] != k) {
+        lastRow[i - elimStart] = k;
         elimRows[elimPtrs[i - elimStart]++] = k;
       }
     }
   }
   rewindVec(elimPtrs);
+
+  // The fill: pairs (k, w), elimEnd <= w < k, of rows having an entry in the same eliminated
+  // column. If they fit in memory they are generated column by column (sequential access) into
+  // per-row buckets, else each row walks the columns of its eliminated entries (random access)
+  int64_t numRows0 = ord - elimEnd, numPairs = 0;
+  for (int64_t c = 0; c < numElim; c++) {
+    int64_t d = elimPtrs[c + 1] - elimPtrs[c];
+    numPairs += d * (d - 1) / 2;
+  }
+  // With few rows (eg. the cameras of a BA problem) the pairs are set in a bitmap of rows x rows
+  // (no duplicates, fits in cache), else they are collected in per-row buckets if they fit in
+  // memory, else each row walks the columns of its eliminated entries
+  constexpr int64_t kMaxBitmapRows = 16384;              // up to 32MB
+  constexpr int64_t kMaxBucketPairs = int64_t(1) << 26;  // 256MB of int32 entries
+  const bool bitmap = numRows0 <= kMaxBitmapRows;
+  const bool buckets = !bitmap && numPairs <= kMaxBucketPairs && numRows0 < (int64_t(1) << 31);
+  const int64_t bitmapWords = (numRows0 + 63) / 64;
+  vector<uint64_t> pairBits;
+  if (bitmap) {
+    pairBits.assign(numRows0 * bitmapWords, 0);
+    for (int64_t c = 0; c < numElim; c++) {
+      for (int64_t b = elimPtrs[c] + 1; b < elimPtrs[c + 1]; b++) {
+        uint64_t* row = pairBits.data() + (elimRows[b] - elimEnd) * bitmapWords;
+        for (int64_t a = elimPtrs[c]; a < b; a++) {
+          int64_t w = elimRows[a] - elimEnd;
+          row[w >> 6] |= uint64_t(1) << (w & 63);
+        }
+      }
+    }
+  }
+  vector<int64_t> fillPtr;
+  vector<int32_t> fillRows;  // relative to elimEnd
+  if (buckets) {
+    fillPtr.assign(numRows0 + 1, 0);
+    for (int64_t c = 0; c < numElim; c++) {
+      for (int64_t b = elimPtrs[c] + 1; b < elimPtrs[c + 1]; b++) {
+        fillPtr[elimRows[b] - elimEnd] += b - elimPtrs[c];  // all the rows before it
+      }
+    }
+    cumSumVec(fillPtr);
+    fillRows.resize(fillPtr[numRows0]);
+    for (int64_t c = 0; c < numElim; c++) {
+      for (int64_t b = elimPtrs[c] + 1; b < elimPtrs[c + 1]; b++) {
+        int64_t& pos = fillPtr[elimRows[b] - elimEnd];
+        for (int64_t a = elimPtrs[c]; a < b; a++) {
+          fillRows[pos++] = (int32_t)(elimRows[a] - elimEnd);
+        }
+      }
+    }
+    rewindVec(fillPtr);
+  }
 
   // compute rows >= elimEnd in parallel, in chunks. Row k contains the original
   // entries with column < elimEnd, followed by the union (sorted) of the original
@@ -205,58 +273,92 @@ SparseStructure SparseStructure::addIndependentEliminationFill(int64_t elimStart
   int64_t numChunks = std::min<int64_t>(numRows, 256);
   vector<vector<int64_t>> chunkInds(numChunks);
   vector<int64_t> rowSize(numRows);
-  analysisParallelFor(0L, numChunks, 1L, [&](int64_t c0, int64_t c1) {
-        vector<int64_t> tags(numRows, -1);
-        vector<int64_t> lowTags(elimEnd, -1);  // low entries already in the row
-        vector<int64_t> high;
-        for (int64_t c = c0; c < c1; c++) {
-          int64_t kBegin = elimEnd + numRows * c / numChunks;
-          int64_t kEnd = elimEnd + numRows * (c + 1) / numChunks;
-          auto& out = chunkInds[c];
-          for (int64_t k = kBegin; k < kEnd; k++) {
-            size_t rowBegin = out.size();
-            high.clear();
-            tags[k - elimEnd] = k;
-            high.push_back(k);
-            for (int64_t q = ptrs[k], qEnd = ptrs[k + 1]; q < qEnd; q++) {
-              int64_t i = inds[q];
-              if (i > k) {
-                continue;  // upper half entries are ignored (as the diagonal, added above)
-              }
-              if (i < elimEnd) {
-                if (lowTags[i] == k) {
-                  continue;  // duplicate entry, row and fill already added
-                }
-                lowTags[i] = k;
-                out.push_back(i);
-                if (i >= elimStart) {  // walk rows of elim column i, below k
-                  for (int64_t t = elimPtrs[i - elimStart], tEnd = elimPtrs[i - elimStart + 1];
-                       t < tEnd; t++) {
-                    int64_t w = elimRows[t];
-                    if (w >= k) {
-                      break;  // sorted
-                    }
-                    if (tags[w - elimEnd] != k) {
-                      tags[w - elimEnd] = k;
-                      high.push_back(w);
-                    }
-                  }
-                }
-              } else if (tags[i - elimEnd] != k) {
-                tags[i - elimEnd] = k;
-                high.push_back(i);
-              }
-            }
-            if (sortIdx) {
-              std::sort(out.begin() + rowBegin, out.end());
-              out.erase(std::unique(out.begin() + rowBegin, out.end()), out.end());
-              std::sort(high.begin(), high.end());
-            }
-            out.insert(out.end(), high.begin(), high.end());
-            rowSize[k - elimEnd] = out.size() - rowBegin;
+  // each call processes a few chunks, the work arrays are allocated once per call
+  int64_t chunksPerCall = std::max<int64_t>(1, numChunks / (4 * analysisThreads()));
+  analysisParallelFor(0L, numChunks, chunksPerCall, [&](int64_t c0, int64_t c1) {
+    vector<int64_t> tags(numRows, -1);
+    vector<int64_t> high, low;
+    for (int64_t c = c0; c < c1; c++) {
+      int64_t kBegin = elimEnd + numRows * c / numChunks;
+      int64_t kEnd = elimEnd + numRows * (c + 1) / numChunks;
+      auto& out = chunkInds[c];
+      for (int64_t k = kBegin; k < kEnd; k++) {
+        size_t rowBegin = out.size();
+        high.clear();
+        tags[k - elimEnd] = k;
+        high.push_back(k);
+        // entries before elimEnd, deduplicated (sorted if needed, ie if not increasing)
+        low.clear();
+        bool increasing = true;
+        for (int64_t q = ptrs[k], qEnd = ptrs[k + 1]; q < qEnd; q++) {
+          int64_t i = inds[q];
+          if (i < elimEnd) {
+            increasing = increasing && (low.empty() || low.back() < i);
+            low.push_back(i);
           }
         }
-      });
+        if (!increasing) {
+          std::sort(low.begin(), low.end());
+          low.erase(std::unique(low.begin(), low.end()), low.end());
+        }
+        if (bitmap) {
+          out.insert(out.end(), low.begin(), low.end());
+          const uint64_t* row = pairBits.data() + (k - elimEnd) * bitmapWords;
+          for (int64_t wd = 0; wd < bitmapWords; wd++) {
+            for (uint64_t bits = row[wd]; bits; bits &= bits - 1) {
+              int64_t w = elimEnd + wd * 64 + countTrailingZeros(bits);
+              tags[w - elimEnd] = k;
+              high.push_back(w);
+            }
+          }
+        } else if (buckets) {
+          out.insert(out.end(), low.begin(), low.end());
+          for (int64_t q = fillPtr[k - elimEnd], qEnd = fillPtr[k - elimEnd + 1]; q < qEnd; q++) {
+            int64_t w = fillRows[q] + elimEnd;
+            if (tags[w - elimEnd] != k) {
+              tags[w - elimEnd] = k;
+              high.push_back(w);
+            }
+          }
+        }
+        static const std::vector<int64_t> noRows;
+        const std::vector<int64_t>& lowWalk = (bitmap || buckets) ? noRows : low;  // (no copy)
+        for (int64_t i : lowWalk) {
+          out.push_back(i);
+          if (i >= elimStart) {  // walk rows of elim column i, below k
+            for (int64_t t = elimPtrs[i - elimStart], tEnd = elimPtrs[i - elimStart + 1]; t < tEnd;
+                 t++) {
+              int64_t w = elimRows[t];
+              if (w >= k) {
+                break;  // sorted
+              }
+              if (tags[w - elimEnd] != k) {
+                tags[w - elimEnd] = k;
+                high.push_back(w);
+              }
+            }
+          }
+        }
+        for (int64_t q = ptrs[k], qEnd = ptrs[k + 1]; q < qEnd; q++) {
+          int64_t i = inds[q];
+          if (i > k) {
+            continue;  // upper half entries are ignored (as the diagonal, added above)
+          }
+          if (i >= elimEnd && tags[i - elimEnd] != k) {
+            tags[i - elimEnd] = k;
+            high.push_back(i);
+          }
+        }
+        if (sortIdx) {
+          std::sort(out.begin() + rowBegin, out.end());
+          out.erase(std::unique(out.begin() + rowBegin, out.end()), out.end());
+          std::sort(high.begin(), high.end());
+        }
+        out.insert(out.end(), high.begin(), high.end());
+        rowSize[k - elimEnd] = out.size() - rowBegin;
+      }
+    }
+  });
 
   SparseStructure retv;
   retv.ptrs.resize(ord + 1);
@@ -374,6 +476,7 @@ std::vector<int64_t> SparseStructure::fillReducingPermutation() const {
 
 std::vector<int64_t> SparseStructure::fillReducingPermutation() const {
   using INT = int;
+
   std::vector<INT> colPtr(ptrs.begin(), ptrs.end()), rowInd(inds.begin(), inds.end());
 
   using namespace Eigen;

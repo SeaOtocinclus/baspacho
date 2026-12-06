@@ -2,7 +2,10 @@
 set(BaSpaCho_sources
     CoalescedBlockMatrix.cpp
     ComputationModel.cpp
+    ComputationModelFit.cpp
     EliminationTree.cpp
+    FactorTimeEstimate.cpp
+    MergeOptimizer.cpp
     MatOpsFast.cpp
     MatOpsRef.cpp
     Solver.cpp

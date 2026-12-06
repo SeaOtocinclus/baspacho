@@ -9,8 +9,10 @@
 #include <algorithm>
 #include <queue>
 #include <tuple>
+#include <unordered_map>
 #include "baspacho/baspacho/ComputationModel.h"
 #include "baspacho/baspacho/DebugMacros.h"
+#include "baspacho/baspacho/MergeOptimizer.h"
 #include "baspacho/baspacho/Utils.h"
 
 namespace BaSpaCho {
@@ -21,7 +23,8 @@ EliminationTree::EliminationTree(const vector<int64_t>& paramSize, const SparseS
                                  const ComputationModel* compMod)
     : paramSize(paramSize),
       ss(ss),
-      compMod(compMod ? *compMod : ComputationModel::model_OpenBlas_i7_1185g7) {
+      compMod(compMod ? *compMod : ComputationModel::model_OpenBlas_i7_1185g7),
+      optCompMod(compMod ? *compMod : ComputationModel::model_OpenBlas_i7_1185g7_nonneg) {
   BASPACHO_CHECK_EQ(paramSize.size(), ss.ptrs.size() - 1);
 }
 
@@ -118,6 +121,196 @@ void EliminationTree::buildTree() {
   }
 }
 
+void EliminationTree::buildTreeFast() {
+  int64_t ord = ss.order();
+  fastSymbolic = true;
+  nodeSize = paramSize;
+
+  // elimination tree (Liu, with path compression), ss is the lower half by rows
+  parent.assign(ord, -1);
+  vector<int64_t> ancestor(ord, -1);
+  for (int64_t k = 0; k < ord; k++) {
+    for (int64_t q = ss.ptrs[k], qEnd = ss.ptrs[k + 1]; q < qEnd; q++) {
+      for (int64_t i = ss.inds[q], inext; i != -1 && i < k; i = inext) {
+        inext = ancestor[i];
+        ancestor[i] = k;
+        if (inext == -1) {
+          parent[i] = k;
+        }
+      }
+    }
+  }
+
+  // postorder (iterative dfs on the children lists)
+  vector<int64_t> head(ord, -1), next(ord, -1), post(ord), stack;
+  for (int64_t j = ord - 1; j >= 0; j--) {
+    if (parent[j] != -1) {
+      next[j] = head[parent[j]];
+      head[parent[j]] = j;
+    }
+  }
+  int64_t k = 0;
+  for (int64_t r = 0; r < ord; r++) {
+    if (parent[r] != -1) {
+      continue;
+    }
+    stack.push_back(r);
+    while (!stack.empty()) {
+      int64_t p = stack.back();
+      int64_t c = head[p];
+      if (c == -1) {
+        stack.pop_back();
+        post[k++] = p;
+      } else {
+        head[p] = next[c];
+        stack.push_back(c);
+      }
+    }
+  }
+  BASPACHO_CHECK_EQ(k, ord);
+
+  // columns of the lower half: rows i > j having an entry in column j
+  vector<int64_t> colPtr(ord + 1, 0), colRows;
+  for (int64_t r = 0; r < ord; r++) {
+    for (int64_t q = ss.ptrs[r], qEnd = ss.ptrs[r + 1]; q < qEnd; q++) {
+      if (ss.inds[q] < r) {
+        colPtr[ss.inds[q] + 1]++;
+      }
+    }
+  }
+  for (int64_t j = 0; j < ord; j++) {
+    colPtr[j + 1] += colPtr[j];
+  }
+  colRows.resize(colPtr[ord]);
+  {
+    vector<int64_t> pos(colPtr.begin(), colPtr.end() - 1);
+    for (int64_t r = 0; r < ord; r++) {
+      for (int64_t q = ss.ptrs[r], qEnd = ss.ptrs[r + 1]; q < qEnd; q++) {
+        if (ss.inds[q] < r) {
+          colRows[pos[ss.inds[q]]++] = r;
+        }
+      }
+    }
+  }
+
+  // column counts (Gilbert-Ng-Peyton, as cs_counts), both in blocks and weighted by the param
+  // sizes (scalar rows): count(j) = sum over the rows i whose row subtree contains j
+  vector<int64_t> first(ord, -1), maxfirst(ord, -1), prevleaf(ord, -1);
+  vector<int64_t> delta(ord, 0), wdelta(ord, 0);
+  for (int64_t i = 0; i < ord; i++) {
+    ancestor[i] = i;
+  }
+  for (int64_t kk = 0; kk < ord; kk++) {
+    int64_t j = post[kk];
+    if (first[j] == -1) {  // j is a leaf
+      delta[j] = 1;
+      wdelta[j] = paramSize[j];
+    }
+    for (; j != -1 && first[j] == -1; j = parent[j]) {
+      first[j] = kk;
+    }
+  }
+  for (int64_t kk = 0; kk < ord; kk++) {
+    int64_t j = post[kk];
+    if (parent[j] != -1) {
+      delta[parent[j]]--;
+      wdelta[parent[j]] -= paramSize[j];
+    }
+    for (int64_t q = colPtr[j], qEnd = colPtr[j + 1]; q < qEnd; q++) {
+      int64_t i = colRows[q];
+      if (first[j] <= maxfirst[i]) {
+        continue;  // A(i,j) is not a leaf of the row subtree of i
+      }
+      maxfirst[i] = first[j];
+      int64_t jprev = prevleaf[i];
+      prevleaf[i] = j;
+      delta[j]++;
+      wdelta[j] += paramSize[i];
+      if (jprev != -1) {  // subtract at the least common ancestor of jprev and j
+        int64_t lca = jprev;
+        while (lca != ancestor[lca]) {
+          lca = ancestor[lca];
+        }
+        for (int64_t s = jprev, sparent; s != lca; s = sparent) {
+          sparent = ancestor[s];
+          ancestor[s] = lca;
+        }
+        delta[lca]--;
+        wdelta[lca] -= paramSize[i];
+      }
+    }
+    if (parent[j] != -1) {
+      ancestor[j] = parent[j];
+    }
+  }
+  for (int64_t kk = 0; kk < ord; kk++) {  // sum the deltas over the subtrees
+    int64_t j = post[kk];
+    if (parent[j] != -1) {
+      delta[parent[j]] += delta[j];
+      wdelta[parent[j]] += wdelta[j];
+    }
+  }
+  nodeRowBlocks.resize(ord);
+  nodeRows.resize(ord);
+  for (int64_t j = 0; j < ord; j++) {
+    nodeRowBlocks[j] = delta[j] - 1;  // below the diagonal
+    nodeRows[j] = wdelta[j] - paramSize[j];
+  }
+}
+
+// Relaxed amalgamation (as CHOLMOD's, with larger size thresholds): a child is merged into its
+// parent if no explicit zeros are added, or if the merged node is small enough for its fraction
+// of explicit zeros: sizes (scalar columns) and zero fractions below. Tuned with InitBench on BA,
+// pose graphs, meshes and FEM matrices: same or faster factor than the computation-model merges
+static constexpr double kRelaxSize[3] = {8, 32, 96};
+static constexpr double kRelaxZeros[3] = {0.8, 0.1, 0.05};
+
+void EliminationTree::computeMergesFast() {
+  int64_t ord = ss.order();
+  numMergedNodes.assign(ord, 1);
+  mergeWith.assign(ord, -1);
+  numMerges = 0;
+
+  // explicit zeros of the (merged) nodes: merging k into p, the columns of k get the rows of p
+  // (and its diagonal block) they don't have
+  vector<double> zeros(ord, 0.0);
+  auto pickUpScore = [&](int64_t k, int64_t p) -> double {
+    return ((double)nodeRows[k]) / (nodeRows[p] + nodeSize[p]);
+  };
+  priority_queue<tuple<double, int64_t, int64_t>> mergeCandidates;
+  for (int64_t k = ord - 1; k >= 0; k--) {
+    if (forbidMerge[k] || parent[k] == -1) {
+      continue;
+    }
+    mergeCandidates.emplace(pickUpScore(k, parent[k]), k, parent[k]);
+  }
+  while (!mergeCandidates.empty()) {
+    auto [score, k, p] = mergeCandidates.top();
+    mergeCandidates.pop();
+    int64_t oldP = p;
+    p = mergedRoot(p);
+    if (oldP != p) {  // parent was merged, re-prioritize
+      mergeCandidates.emplace(pickUpScore(k, p), k, p);
+      continue;
+    }
+    double sk = nodeSize[k], sp = nodeSize[p], sm = sk + sp;
+    double z = zeros[k] + zeros[p] + sk * std::max(0.0, (double)(nodeRows[p] + sp - nodeRows[k]));
+    double frac = z / (sm * (sm + 1) / 2 + sm * nodeRows[p]);
+    bool willMerge = (z == 0 && (!fundamentalOnly || sm <= fundamentalMaxSize)) ||
+                     (!fundamentalOnly && sm <= kRelaxSize[0]) ||
+                     (!fundamentalOnly &&
+                      ((sm <= kRelaxSize[1] && frac < kRelaxZeros[0]) ||
+                       (sm <= kRelaxSize[2] && frac < kRelaxZeros[1]) || frac < kRelaxZeros[2]));
+    if (willMerge) {
+      zeros[p] = z;
+      mergeWith[k] = p;
+      nodeSize[p] += nodeSize[k];
+      numMergedNodes[p] += numMergedNodes[k];
+      numMerges++;
+    }
+  }
+}
+
 // Compute node heights:
 // depending on the structure of the matrix, if we have many small leaf
 // nodes (height = 0) we can eliminate them with a sparse elimination
@@ -132,6 +325,7 @@ void EliminationTree::computeNodeHeights(const vector<int64_t>& noCrossPoints) {
 
   unmergedHeightNode.resize(ord);
   forbidMerge.assign(ord, false);
+  isSparseElim.assign(ord, false);
 
   vector<int64_t> height(ord, 0);
   for (size_t rangeIndex = 0; rangeIndex < noCrossPoints.size() + 1; rangeIndex++) {
@@ -190,6 +384,7 @@ void EliminationTree::computeSparseElimRanges(const vector<int64_t>& noCrossPoin
 
       for (int64_t k = k0; k < k1; k++) {
         forbidMerge[get<2>(unmergedHeightNode[k])] = true;
+        isSparseElim[get<2>(unmergedHeightNode[k])] = true;
       }
       sparseElimRanges.push_back(k1);
       k0 = k1;
@@ -201,6 +396,22 @@ void EliminationTree::computeSparseElimRanges(const vector<int64_t>& noCrossPoin
   if (sparseElimRanges.size() == 1) {
     sparseElimRanges.pop_back();
   }
+}
+
+// the node a node was merged into (following mergeWith), with path compression
+int64_t EliminationTree::mergedRoot(int64_t p) {
+  int64_t root = p;
+  while (mergeWith[root] != -1) {
+    root = mergeWith[root];
+  }
+  while (p != root) {
+    int64_t next = mergeWith[p];
+    if (next != root) {
+      mergeWith[p] = root;
+    }
+    p = next;
+  }
+  return root;
 }
 
 void EliminationTree::computeMerges() {
@@ -233,11 +444,7 @@ void EliminationTree::computeMerges() {
     mergeCandidates.pop();
 
     auto oldP = p;
-    BASPACHO_CHECK_LT(p, (int64_t)mergeWith.size());
-    while (mergeWith[p] != -1) {
-      p = mergeWith[p];
-      BASPACHO_CHECK_LT(p, (int64_t)mergeWith.size());
-    }
+    p = mergedRoot(p);
 
     // parent was merged? value changed, re-prioritize
     if (oldP != p) {
@@ -316,6 +523,235 @@ void EliminationTree::computeMerges() {
   }
 }
 
+namespace {
+
+// input of MergeOptimizer for the coarse partition `coarseOf` (node of each span, the ids of the
+// nodes increasing with their top span): structure of each coarse node computed as the union of
+// the entries of A in its columns and of the structures of its children (as computeAggregateStruct)
+struct OptInput {
+  std::vector<int64_t> parent, size, rows, top;
+  std::vector<bool> canMerge, sparse;
+  std::vector<std::vector<MergeOptimizer::Board>> colBoards;
+};
+
+OptInput buildOptInput(const SparseStructure& ss, const vector<int64_t>& paramSize,
+                       const vector<int64_t>& spanParent, const vector<int64_t>& coarseOf,
+                       int64_t numCoarse, const vector<bool>& forbidMerge,
+                       const vector<bool>& isSparseElim) {
+  int64_t ord = ss.order();
+  OptInput in;
+  in.top.assign(numCoarse, -1);
+  in.size.assign(numCoarse, 0);
+  for (int64_t s = 0; s < ord; s++) {
+    int64_t a = coarseOf[s];
+    in.top[a] = std::max(in.top[a], s);
+    in.size[a] += paramSize[s];
+  }
+  in.parent.resize(numCoarse);
+  in.canMerge.resize(numCoarse);
+  in.sparse.resize(numCoarse);
+  for (int64_t a = 0; a < numCoarse; a++) {
+    int64_t t = in.top[a];
+    in.parent[a] = spanParent[t] == -1 ? -1 : coarseOf[spanParent[t]];
+    BASPACHO_CHECK(in.parent[a] == -1 || in.parent[a] > a);
+    in.canMerge[a] = !forbidMerge[t];
+    in.sparse[a] = isSparseElim[t];
+  }
+
+  // entries of A (lower half, ss by rows) grouped by coarse column
+  vector<int64_t> aPtr(numCoarse + 1, 0);
+  for (int64_t k = 0; k < ord; k++) {
+    for (int64_t q = ss.ptrs[k]; q < ss.ptrs[k + 1]; q++) {
+      int64_t i = ss.inds[q];
+      if (i < k && coarseOf[i] != coarseOf[k]) {
+        aPtr[coarseOf[i] + 1]++;
+      }
+    }
+  }
+  for (int64_t a = 0; a < numCoarse; a++) {
+    aPtr[a + 1] += aPtr[a];
+  }
+  vector<int64_t> aRows(aPtr[numCoarse]);
+  {
+    vector<int64_t> pos(aPtr.begin(), aPtr.end() - 1);
+    for (int64_t k = 0; k < ord; k++) {
+      for (int64_t q = ss.ptrs[k]; q < ss.ptrs[k + 1]; q++) {
+        int64_t i = ss.inds[q];
+        if (i < k && coarseOf[i] != coarseOf[k]) {
+          aRows[pos[coarseOf[i]]++] = k;
+        }
+      }
+    }
+  }
+
+  vector<int64_t> firstChild(numCoarse, -1), nextSibling(numCoarse, -1);
+  for (int64_t a = numCoarse - 1; a >= 0; a--) {
+    if (in.parent[a] != -1) {
+      nextSibling[a] = firstChild[in.parent[a]];
+      firstChild[in.parent[a]] = a;
+    }
+  }
+  vector<int64_t> structPtr(1, 0), structRows, tags(ord, -1);
+  in.colBoards.resize(numCoarse);
+  in.rows.assign(numCoarse, 0);
+  vector<int64_t> lastSeen(numCoarse, -1);
+  for (int64_t a = 0; a < numCoarse; a++) {
+    size_t begin = structRows.size();
+    for (int64_t q = aPtr[a]; q < aPtr[a + 1]; q++) {
+      int64_t r = aRows[q];
+      if (tags[r] != a) {
+        tags[r] = a;
+        structRows.push_back(r);
+      }
+    }
+    for (int64_t b = firstChild[a]; b != -1; b = nextSibling[b]) {
+      for (int64_t q = structPtr[b]; q < structPtr[b + 1]; q++) {
+        int64_t r = structRows[q];
+        if (coarseOf[r] != a && tags[r] != a) {
+          tags[r] = a;
+          structRows.push_back(r);
+        }
+      }
+    }
+    sort(structRows.begin() + begin, structRows.end());
+    structPtr.push_back(structRows.size());
+
+    // boards: rows grouped by coarse row node (contiguous, the rows are on the path to the root)
+    auto& boards = in.colBoards[a];
+    for (size_t q = begin; q < structRows.size(); q++) {
+      int64_t r = structRows[q];
+      int64_t rn = coarseOf[r];
+      if (boards.empty() || boards.back().c != rn) {
+        BASPACHO_CHECK(lastSeen[rn] != a);  // contiguity
+        lastSeen[rn] = a;
+        boards.push_back(MergeOptimizer::Board{(int32_t)rn, 0, 0, 0, 0});
+      }
+      boards.back().bc++;
+      boards.back().m += paramSize[r];
+    }
+    int64_t brDown = 0, rowsDown = 0;
+    for (int64_t i = (int64_t)boards.size() - 1; i >= 0; i--) {
+      boards[i].brDown = (int32_t)brDown;
+      boards[i].rowsDown = (int32_t)rowsDown;
+      brDown += boards[i].bc;
+      rowsDown += boards[i].m;
+    }
+    in.rows[a] = rowsDown;
+    BASPACHO_CHECK_LT(rowsDown, (int64_t)1 << 31);
+  }
+  BASPACHO_CHECK_LT(numCoarse, (int64_t)1 << 31);
+  return in;
+}
+
+}  // namespace
+
+// span-level partition (root span of each span) of the current merges
+static vector<int64_t> currentPartition(EliminationTree& et) {
+  int64_t ord = et.ss.order();
+  vector<int64_t> r(ord);
+  for (int64_t s = 0; s < ord; s++) {
+    r[s] = et.mergedRoot(s);
+  }
+  return r;
+}
+
+vector<int64_t> EliminationTree::partitionFast(bool fundamental, double fundamentalCap) {
+  nodeSize = paramSize;
+  fundamentalOnly = fundamental;
+  fundamentalMaxSize = fundamentalCap;
+  computeMergesFast();
+  fundamentalOnly = false;
+  auto r = currentPartition(*this);
+  nodeSize = paramSize;
+  return r;
+}
+
+// Fast: maximum size of the fundamental supernodes the merge optimization starts from (in a
+// large dense supernode the potrf is less efficient than the trsm/syrk of a split one, so they
+// must be splittable). Insensitive between 32 and 128 in the experiments
+static constexpr double kFundamentalCap = 32;
+
+void EliminationTree::computeMergesOptimized() {
+  int64_t ord = ss.order();
+  // a model with negative coefficients predicts negative or decreasing times for some (large)
+  // operations, which the optimization would exploit (eg. merging everything into a dense lump)
+  BASPACHO_CHECK(optCompMod.isNonNegative());
+
+  // starting partitions (span level): the (capped) fundamental and the relaxed supernodes. The
+  // nodes of the optimization are their intersections (connected subtrees: their intersections
+  // are connected)
+  vector<vector<int64_t>> starts;
+  starts.push_back(partitionFast(true, kFundamentalCap));
+  starts.push_back(partitionFast(false, 0));
+  vector<int64_t> coarseOf(ord);
+  int64_t numCoarse = 0;
+  {
+    // label = (fundamental root, relaxed root); ids increasing with the top span of the group
+    const auto& fund = starts[0];
+    const auto& relax = starts[1];
+    std::unordered_map<int64_t, int64_t> labelOf;  // (fund * ord + relax) -> label
+    labelOf.reserve(ord);
+    vector<int64_t> label(ord), labelTop;
+    for (int64_t s = 0; s < ord; s++) {
+      auto [it, isNew] = labelOf.emplace(fund[s] * ord + relax[s], labelTop.size());
+      if (isNew) labelTop.push_back(-1);
+      label[s] = it->second;
+      labelTop[label[s]] = std::max(labelTop[label[s]], s);
+    }
+    vector<int64_t> labelId(labelTop.size(), -1);
+    for (int64_t s = 0; s < ord; s++) {
+      if (labelTop[label[s]] == s) labelId[label[s]] = numCoarse++;
+    }
+    for (int64_t s = 0; s < ord; s++) {
+      coarseOf[s] = labelId[label[s]];
+    }
+  }
+
+  OptInput in =
+      buildOptInput(ss, paramSize, parent, coarseOf, numCoarse, forbidMerge, isSparseElim);
+  // merges of a (span-level) partition of which the nodes are a refinement
+  auto replay = [&](MergeOptimizer& o, const vector<int64_t>& spanPart) {
+    for (int64_t a = numCoarse - 1; a >= 0; a--) {
+      int64_t t = in.top[a];
+      if (parent[t] != -1 && spanPart[t] == spanPart[parent[t]]) {
+        BASPACHO_CHECK(in.canMerge[a] && !in.sparse[a]);
+        o.applyMerge(a, o.root(in.parent[a]));
+      }
+    }
+  };
+
+  vector<int64_t> best(numCoarse);
+  double bestCost = 0;
+  bool first = true;
+  for (auto& st : starts) {
+    MergeOptimizer o(optCompMod, in.parent, in.size, in.rows, in.canMerge, in.sparse, in.colBoards);
+    replay(o, st);
+    o.steepest();
+    if (first || o.total < bestCost) {
+      first = false;
+      bestCost = o.total;
+      for (int64_t a = 0; a < numCoarse; a++) best[a] = o.root(a);
+    }
+  }
+  starts.clear();
+  optimizedCost = bestCost;
+
+  // back to spans: every span merged into the top span of its final lump
+  nodeSize = paramSize;
+  numMergedNodes.assign(ord, 1);
+  mergeWith.assign(ord, -1);
+  numMerges = 0;
+  for (int64_t s = 0; s < ord; s++) {
+    int64_t t = in.top[best[coarseOf[s]]];
+    if (t != s) {
+      mergeWith[s] = t;
+      nodeSize[t] += paramSize[s];
+      numMergedNodes[t]++;
+      numMerges++;
+    }
+  }
+}
+
 // collapse pointer to parent, make parent become root ancestor
 void EliminationTree::collapseMergePointers() {
   int64_t ord = ss.order();
@@ -349,7 +785,18 @@ void EliminationTree::processTree(bool detectSparseElimRanges, const vector<int6
     numMergedNodes.assign(ord, 1);
     numMerges = 0;
   } else {
-    computeMerges();
+    MergeMode mode = mergeMode;
+    if (mode == MergeAuto) {
+      mode = fastSymbolic ? MergeOptimized : MergeGreedy;
+    }
+    if (mode == MergeRelaxed) {
+      computeMergesFast();
+    } else if (mode == MergeGreedy) {
+      BASPACHO_CHECK(!fastSymbolic);  // needs buildTree
+      computeMerges();
+    } else {
+      computeMergesOptimized();
+    }
     collapseMergePointers();
   }
 

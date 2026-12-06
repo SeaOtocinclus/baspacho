@@ -10,6 +10,7 @@
 #include <memory>
 #include <unordered_set>
 #include "baspacho/baspacho/CoalescedBlockMatrix.h"
+#include "baspacho/baspacho/FactorTimeEstimate.h"
 #include "baspacho/baspacho/MatOps.h"
 #include "baspacho/baspacho/SparseStructure.h"
 
@@ -36,6 +37,9 @@ class Solver {
   // constructor, from RAW factor skeleton (do not call directly, use createSolver)
   Solver(CoalescedBlockMatrixSkel&& factorSkel, std::vector<int64_t>&& sparseElimRanges,
          std::vector<int64_t>&& permutation, OpsPtr&& ops, int64_t canFactorUpTo = -1);
+
+  // time of the factorization estimated by a computation model (no data allocated)
+  FactorTimeEstimate estimatedFactorTime(const ComputationModel& model) const;
 
   // return a (permuted) accessor to access factor's block (re-ordering is auto-applied)
   PermutedCoalescedAccessor accessor() const {
@@ -220,6 +224,14 @@ enum AddFillPolicy {
 // forward def, represent the computation model to tune for
 struct ComputationModel;
 
+// symbolic analysis, see Settings::analysis
+enum AnalysisMode {
+  AnalysisAuto,     // Fast on the CPU backends, Exact on the GPU backends
+  AnalysisFast,     // column counts, small supernodes, merges optimized with the computation model
+  AnalysisExact,    // (previous analysis) full structure of the factor, greedy merges
+  AnalysisRelaxed,  // column counts and relaxed amalgamation only (no computation model)
+};
+
 /**
  * Settings for `createSolver` function below (symbolic analysis of a sparse block matrix).
  */
@@ -229,6 +241,31 @@ struct Settings {
   BackendType backend = BackendFast;
   AddFillPolicy addFillPolicy = AddFillComplete;
   const ComputationModel* computationModel = nullptr;
+  // Symbolic analysis: how the parameters are merged into supernodes (lumps), see
+  // doc/analysis.md.
+  // * Fast: the elimination tree and the column counts of the factor (O(nnz(A))) give the
+  //   fundamental supernodes (capped in size) and the relaxed supernodes; from each, merges are
+  //   made by steepest descent on the factorization time estimated by `computationModel` (with
+  //   the exact cost of the operations issued by `factor`), and the better result is kept. The
+  //   model must have non-negative coefficients (ComputationModel::isNonNegative).
+  // * Exact: the previous analysis, which computes the structure of the factor and merges
+  //   greedily on an estimate of the merge's effect on the two nodes.
+  // * Relaxed: as Fast without the model, merging by the fraction of explicit zeros only.
+  // * Auto: Fast on the CPU backends; Exact on the GPU backends (Fast is not validated on GPU
+  //   hardware) and when `computationModel` has negative coefficients (as the original fits).
+  // Measured on a CPU (single thread, 37-39 problems, geometric means relative to Exact), the
+  // analysis takes 0.80x (Fast, with the default models) and 0.45x (Relaxed) the time, and the
+  // factorization 0.96x (Fast, range 0.50-1.30) and 0.95x (Relaxed, range 0.67-1.78). The
+  // model-driven merges pay off only as far as the model is accurate on the machine.
+  AnalysisMode analysis = AnalysisAuto;
+  // Elimination order of the parameters after the sparse elimination ranges, used instead of the
+  // fill-reducing (AMD) order when non-empty: entry k is the parameter eliminated k-th, counted
+  // from the end of the ranges (a permutation of 0..n-1, n the number of those parameters). For
+  // problems whose structure is known a priori, as a band from a trajectory ordered in time. The
+  // elimination tree may still reorder within the order's freedom (a postorder, which adds no
+  // fill), and `elimLastIds` still go last. Not allowed with AddFillNone and
+  // AddFillForGivenElims, which do not reorder.
+  std::vector<int64_t> bottomPermutation;
 };
 
 /**

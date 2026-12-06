@@ -826,6 +826,7 @@ SolverPtr createSolver(const Settings& settings, const std::vector<int64_t>& par
 
   // create a factor where either no fill is added, either limited for given elims
   if (settings.addFillPolicy == AddFillNone || settings.addFillPolicy == AddFillForGivenElims) {
+    BASPACHO_CHECK(settings.bottomPermutation.empty());  // (no reordering with these policies)
     vector<int64_t> spanStart;
     spanStart.reserve(paramSize.size() + 1);
     spanStart.insert(spanStart.end(), paramSize.begin(), paramSize.end());
@@ -850,8 +851,21 @@ SolverPtr createSolver(const Settings& settings, const std::vector<int64_t>& par
   SparseStructure ssBottom = ss.extractRightBottom(givenSparseElimEnd);
   timer.mark("extractBR");
 
-  // find best permutation for right-bottom corner that is left
-  vector<int64_t> permutation = ssBottom.fillReducingPermutation();
+  // find best permutation for right-bottom corner that is left (or take the given one)
+  vector<int64_t> permutation;
+  if (settings.bottomPermutation.empty()) {
+    permutation = ssBottom.fillReducingPermutation();
+  } else {
+    permutation = settings.bottomPermutation;
+    BASPACHO_CHECK_EQ((int64_t)permutation.size(), ssBottom.order());
+    vector<char> seen(permutation.size(), 0);
+    for (int64_t p : permutation) {
+      BASPACHO_CHECK_GE(p, 0);
+      BASPACHO_CHECK_LT(p, (int64_t)permutation.size());
+      BASPACHO_CHECK(!seen[p]);
+      seen[p] = 1;
+    }
+  }
   timer.mark("amd");
   vector<int64_t> noCrossPoints;
   if (!elimLastIds.empty()) {  // force those params to go last
@@ -874,16 +888,44 @@ SolverPtr createSolver(const Settings& settings, const std::vector<int64_t>& par
 
   timer.mark("permuteBR");
 
-  // auto select computation model (for node merge heuristic), if not provided
-  const ComputationModel* compModel = settings.computationModel ? settings.computationModel
-                                      : settings.backend == BackendCuda
-                                          ? &ComputationModel::model_Cuda117_2080Ti
-                                          : &ComputationModel::model_OpenBlas_i7_1185g7;
+  // the analysis: Auto is Fast on the CPU backends, Exact (the previous analysis) on the GPU
+  // backends, whose model is not validated on hardware, and with a given model that Fast cannot
+  // use (negative coefficients, as the original fits)
+  BackendType backend = settings.backend == BackendAuto ? detectBestBackend() : settings.backend;
+  bool gpu = backend == BackendCuda || backend == BackendMetal;
+  AnalysisMode analysis = settings.analysis;
+  if (analysis == AnalysisAuto) {
+    bool modelOk = !settings.computationModel || settings.computationModel->isNonNegative();
+    analysis = !gpu && modelOk ? AnalysisFast : AnalysisExact;
+  }
+
+  // computation model of the backend, if not provided: Exact uses the original fits as before
+  // (model_Metal_CI_paravirtual on Metal), Fast needs non-negative coefficients
+  const ComputationModel* compModel = settings.computationModel;
+  if (!compModel) {
+    bool fast = analysis == AnalysisFast;
+    compModel = backend == BackendMetal ? &ComputationModel::model_Metal_CI_paravirtual
+                : backend == BackendCuda
+                    ? (fast ? &ComputationModel::model_Cuda117_2080Ti_bounded
+                            : &ComputationModel::model_Cuda117_2080Ti)
+                    : (fast ? &ComputationModel::model_OpenBlas_i7_1185g7_nonneg
+                            : &ComputationModel::model_OpenBlas_i7_1185g7);
+  }
 
   // compute as ordinary elimination tree on br-corner
   EliminationTree et(sortedBottomParamSize, sortedSsBottom, compModel);
   timer.mark("etInit");
-  et.buildTree();
+  if (analysis == AnalysisFast) {
+    et.buildTreeFast();
+    et.mergeMode = EliminationTree::MergeOptimized;
+  } else if (analysis == AnalysisRelaxed) {
+    et.buildTreeFast();
+    et.mergeMode = EliminationTree::MergeRelaxed;
+  } else {
+    BASPACHO_CHECK_EQ(analysis, AnalysisExact);
+    et.buildTree();  // (the structure of L, needed by the previous analysis)
+    et.mergeMode = EliminationTree::MergeGreedy;
+  }
   timer.mark("etBuild");
   et.processTree(settings.findSparseEliminationRanges, noCrossPoints,
                  settings.addFillPolicy == AddFillForAutoElims);

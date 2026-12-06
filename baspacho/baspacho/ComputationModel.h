@@ -24,11 +24,12 @@ struct ComputationModel {
   ComputationModel(const Eigen::Vector<double, 4>& potrfParams_,
                    const Eigen::Vector<double, 6>& trsmParams_,
                    const Eigen::Vector<double, 6>& sygeParams_,
-                   const Eigen::Vector<double, 4>& asmblParams_)
+                   const Eigen::Vector<double, 4>& asmblParams_, double asmblElemParam_ = 0)
       : potrfParams(potrfParams_),
         trsmParams(trsmParams_),
         sygeParams(sygeParams_),
-        asmblParams(asmblParams_) {}
+        asmblParams(asmblParams_),
+        asmblElemParam(asmblElemParam_) {}
 
   // estimate timings of a `potrf` operation
   double potrfEst(double n) const { return potrfModel(potrfParams, n); }
@@ -42,6 +43,12 @@ struct ComputationModel {
   // estimate timings of a `asmbl` operations
   double asmblEst(double br, double bc) const { return asmblModel(asmblParams, br, bc); }
 
+  // per-element part of an `asmbl`, adding the m x mFull rectangle of the syrk/gemm result (rows
+  // of the target lump, by rows from it to the end of the column) to the factor: the `asmbl`
+  // model only depends on the numbers of blocks, which lets large boards look free (0 in the
+  // models fitted before it was introduced)
+  double asmblElemEst(double m, double mFull) const { return asmblElemParam * m * mFull; }
+
   // linear mode of `syrk/gemm` operation timing (depending on node size)
   Eigen::Vector2d sygeLinEst(double m, double n) const { return sygeLinModel(sygeParams, m, n); }
 
@@ -52,6 +59,7 @@ struct ComputationModel {
   Eigen::Vector<double, 6> trsmParams;
   Eigen::Vector<double, 6> sygeParams;
   Eigen::Vector<double, 4> asmblParams;
+  double asmblElemParam = 0;
 
   // `potrf` model: t ~= a + b*n + c*n^2 + d*n^3
   static double potrfModel(const Eigen::Vector<double, 4>& p, double n) {
@@ -108,9 +116,22 @@ struct ComputationModel {
     return {p[0] + br * p[1], p[2] + br * p[3]};
   }
 
-  // pre-built model collection
+  // all the coefficients are >= 0: every estimate is positive and increasing in each size, as
+  // the optimization of the merges (AnalysisFast) requires (see doc/analysis.md)
+  bool isNonNegative() const {
+    return (potrfParams.array() >= 0).all() && (trsmParams.array() >= 0).all() &&
+           (sygeParams.array() >= 0).all() && (asmblParams.array() >= 0).all() &&
+           asmblElemParam >= 0;
+  }
+
+  // pre-built model collection: the original fits (used by AnalysisExact on the CPU and CUDA
+  // backends, as before AnalysisFast was introduced)
   static const ComputationModel model_OpenBlas_i7_1185g7;
   static const ComputationModel model_Cuda117_2080Ti;
+  // non-negative versions of the above (see ComputationModel.cpp), used by AnalysisFast
+  static const ComputationModel model_OpenBlas_i7_1185g7_nonneg;
+  static const ComputationModel model_Cuda117_2080Ti_bounded;
+  static const ComputationModel model_Metal_CI_paravirtual;
 };
 
 }  // namespace BaSpaCho
