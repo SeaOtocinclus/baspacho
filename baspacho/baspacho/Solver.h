@@ -232,6 +232,11 @@ enum AnalysisMode {
   AnalysisRelaxed,  // column counts and relaxed amalgamation only (no computation model)
 };
 
+// the computation model used when Settings::computationModel is not set: the one fitted on the
+// backend, and for BackendFast with one thread (numThreads <= 4) or 16 threads (see
+// ComputationModel.cpp, doc/analysis.md)
+const ComputationModel& defaultComputationModel(BackendType backend, int numThreads);
+
 /**
  * Settings for `createSolver` function below (symbolic analysis of a sparse block matrix).
  */
@@ -240,6 +245,8 @@ struct Settings {
   int numThreads = 16;
   BackendType backend = BackendFast;
   AddFillPolicy addFillPolicy = AddFillComplete;
+  // estimates of the time of the dense operations, driving the analysis; when not set,
+  // defaultComputationModel(backend, numThreads)
   const ComputationModel* computationModel = nullptr;
   // Symbolic analysis: how the parameters are merged into supernodes (lumps), see
   // doc/analysis.md.
@@ -251,12 +258,14 @@ struct Settings {
   // * Exact: the previous analysis, which computes the structure of the factor and merges
   //   greedily on an estimate of the merge's effect on the two nodes.
   // * Relaxed: as Fast without the model, merging by the fraction of explicit zeros only.
-  // * Auto: Fast on the CPU backends; Exact on the GPU backends (Fast is not validated on GPU
-  //   hardware) and when `computationModel` has negative coefficients (as the original fits).
-  // Measured on a CPU (single thread, 37-39 problems, geometric means relative to Exact), the
-  // analysis takes 0.80x (Fast, with the default models) and 0.45x (Relaxed) the time, and the
-  // factorization 0.96x (Fast, range 0.50-1.30) and 0.95x (Relaxed, range 0.67-1.78). The
-  // model-driven merges pay off only as far as the model is accurate on the machine.
+  // * Auto: Fast on the CPU backends; Exact on the GPU backends (on CUDA Fast gives the same
+  //   factorization times with a slower analysis, on Metal it is not validated on hardware) and
+  //   when `computationModel` has negative coefficients (as the defaults of previous versions).
+  // Measured on a Ryzen 7 3700X (72 problems, geometric means relative to Exact with the default
+  // model of the previous versions), the factorization takes 0.90x the time with one thread and
+  // 0.83x with 16 (Fast), 0.93x and 0.92x (Exact), 0.92x and 1.00x (Relaxed); the analysis 0.98x
+  // and 1.11x (Fast), 0.55x (Relaxed). The gains depend on the model matching the machine and
+  // the number of threads: see doc/analysis.md for how to fit one.
   AnalysisMode analysis = AnalysisAuto;
   // Elimination order of the parameters after the sparse elimination ranges, used instead of the
   // fill-reducing (AMD) order when non-empty: entry k is the parameter eliminated k-th, counted

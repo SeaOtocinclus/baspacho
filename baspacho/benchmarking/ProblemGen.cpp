@@ -303,7 +303,9 @@ BlockProblem generateProblem(const string& text) {
 
   // options: they apply to the vertices which are not in the elimination set (eg. BA cameras)
   int64_t first = prob.numElim;
-  auto active = [&](const pair<int64_t, int64_t>& p) { return p.first >= first && p.second >= first; };
+  auto active = [&](const pair<int64_t, int64_t>& p) {
+    return p.first >= first && p.second >= first;
+  };
   uniform_real_distribution<double> unif(0, 1);
   double drop = spec.opt("drop", 0);
   if (drop > 0) {
@@ -423,8 +425,7 @@ vector<string> randomSuite(int64_t count, uint64_t seed, double scale) {
         break;
       case 7: {  // small world: a ring with connections to any vertex
         int64_t N = rsize(3e3, 2e4, 1);
-        s = "ring:" + to_string(N) + ":" + to_string(ri(1, 3)) +
-            ":far=" + num(rf(50.0, 600.0) / N);
+        s = "ring:" + to_string(N) + ":" + to_string(ri(1, 3)) + ":far=" + num(rf(50.0, 600.0) / N);
       } break;
       case 8: {  // bundle adjustment with locality
         int64_t cams = rsize(200, 2000, 1);

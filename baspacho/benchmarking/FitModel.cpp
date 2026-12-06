@@ -21,20 +21,20 @@ using namespace std;
 
 static void help() {
   cout << "FitModel [options] samples.txt [more samples files...]\n"
-       << "  -time       weight the relative errors by the time (default: plain relative errors)\n"
+       << "  -relative   plain relative errors (default: relative errors weighted by the time)\n"
        << "  -outlier r  reject the samples off by more than a factor r from the fit (default 4)\n"
        << "  -out f      write the parameters to f (use with InitBench -cm file:f)\n";
 }
 
 int main(int argc, char* argv[]) {
-  bool timeWeighted = false;
+  bool timeWeighted = true;
   double outlier = 4.0;
   string out;
   vector<string> inputs;
   for (int i = 1; i < argc; i++) {
     string a = argv[i];
-    if (a == "-time") {
-      timeWeighted = true;
+    if (a == "-relative") {
+      timeWeighted = false;
     } else if (a == "-outlier" && i + 1 < argc) {
       outlier = stod(argv[++i]);
     } else if (a == "-out" && i + 1 < argc) {
@@ -59,7 +59,7 @@ int main(int argc, char* argv[]) {
     samples.load(f);
   }
   ComputationModelFitStats stats[4];
-  ComputationModel model = fitComputationModel(samples, timeWeighted, outlier, 4, stats);
+  ComputationModel model = fitComputationModel(samples, timeWeighted, outlier, 6, stats);
   const char* names[4] = {"potrf", "trsm", "syge", "asmbl"};
   for (int i = 0; i < 4; i++) {
     printf(

@@ -23,8 +23,9 @@ using namespace std;
 
 namespace {
 
-const ComputationModel* models[] = {&ComputationModel::model_OpenBlas_i7_1185g7_nonneg,
-                                    &ComputationModel::model_Cuda117_2080Ti_bounded,
+const ComputationModel* models[] = {&ComputationModel::model_OpenBlas_Ryzen7_3700X,
+                                    &ComputationModel::model_OpenBlas_Ryzen7_3700X_16t,
+                                    &ComputationModel::model_Cuda135_2080Ti,
                                     &ComputationModel::model_Metal_CI_paravirtual};
 
 struct Problem {
@@ -99,14 +100,20 @@ TEST(MergeOptimizer, CostIsFactorTime) {
   }
 }
 
-// the models with negative coefficients (the original fits) predict negative times for large
-// operations: Fast refuses them, and Auto falls back to the previous analysis (Exact)
+// the models with negative coefficients (the defaults of the previous versions) predict negative
+// times for large operations: Fast refuses them, and Auto falls back to the previous analysis
+// (Exact). The default models are non-negative
 TEST(MergeOptimizer, NegativeModels) {
   EXPECT_FALSE(ComputationModel::model_OpenBlas_i7_1185g7.isNonNegative());
   EXPECT_FALSE(ComputationModel::model_Cuda117_2080Ti.isNonNegative());
   EXPECT_LT(ComputationModel::model_Cuda117_2080Ti.sygeEst(3000, 3000, 3000), 0);
   for (const ComputationModel* model : models) {
     EXPECT_TRUE(model->isNonNegative());
+  }
+  for (BackendType backend : {BackendRef, BackendFast, BackendCuda, BackendMetal}) {
+    for (int numThreads : {1, 2, 4, 16, 64}) {
+      EXPECT_TRUE(defaultComputationModel(backend, numThreads).isNonNegative());
+    }
   }
   Problem p = grid3d(6, 2);
   for (const ComputationModel* model :

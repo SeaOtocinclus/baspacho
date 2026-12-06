@@ -28,7 +28,8 @@ static void expectNoStats(Solver& solver) {
 }
 
 static void testStats(BackendType backend) {
-  auto colBlocks = randomCols(80, 0.1, 37);
+  // (large and sparse enough not to be merged in one supernode, whatever the computation model)
+  auto colBlocks = randomCols(400, 0.01, 37);
   SparseStructure ss = columnsToCscStruct(colBlocks).transpose();
   vector<int64_t> paramSize = randomVec(ss.ptrs.size() - 1, 2, 5, 47);
   Settings settings;

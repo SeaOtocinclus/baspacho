@@ -133,7 +133,12 @@ Eigen::VectorXd nnls(const Eigen::MatrixXd& A, const Eigen::VectorXd& b) {
   return x;
 }
 
-// fit of one operation: rows of `features` (the model is linear in its parameters) and times
+// fit of one operation: rows of `features` (the model is linear in its parameters) and times.
+// Weighted non-negative least squares, sum_i (est_i - t_i)^2 / ref_i^p with p = 2 (relative
+// errors) or 1 (time weighted), where ref_i is the estimate of the previous round (t_i in the
+// first): with weights which depend on the shape of the operation and not on the measured time,
+// the fit converges to the mean time of the operations of each shape, so the estimated totals
+// are unbiased (weighting by t_i gives a harmonic-like mean, too low when the timings are spread)
 Eigen::VectorXd fitOp(const Eigen::MatrixXd& features, const Eigen::VectorXd& times,
                       bool timeWeighted, double outlierRatio, int rounds,
                       ComputationModelFitStats* stats) {
@@ -144,14 +149,18 @@ Eigen::VectorXd fitOp(const Eigen::MatrixXd& features, const Eigen::VectorXd& ti
   }
   int64_t numPositive = keep.size();
   Eigen::VectorXd x = Eigen::VectorXd::Zero(n);
-  for (int round = 0; round < max(rounds, 1) && !keep.empty(); round++) {
+  rounds = max(rounds, 1);
+  for (int round = 0; round < rounds && !keep.empty(); round++) {
     Eigen::MatrixXd A(keep.size(), n);
     Eigen::VectorXd b(keep.size());
     for (size_t q = 0; q < keep.size(); q++) {
-      double t = times[keep[q]];
-      double w = timeWeighted ? sqrt(t) : 1.0;
-      A.row(q) = features.row(keep[q]) * (w / t);
-      b[q] = w;
+      double t = times[keep[q]], ref = t;
+      if (round > 0) {  // (kept samples are within outlierRatio of the estimate)
+        ref = min(max(features.row(keep[q]).dot(x), t / outlierRatio), t * outlierRatio);
+      }
+      double w = timeWeighted ? 1.0 / sqrt(ref) : 1.0 / ref;
+      A.row(q) = features.row(keep[q]) * w;
+      b[q] = t * w;
     }
     Eigen::VectorXd scale = A.colwise().norm().transpose().cwiseMax(1e-300);
     for (int64_t j = 0; j < n; j++) A.col(j) /= scale[j];

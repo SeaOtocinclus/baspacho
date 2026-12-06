@@ -124,14 +124,16 @@ struct ComputationModel {
            asmblElemParam >= 0;
   }
 
-  // pre-built model collection: the original fits (used by AnalysisExact on the CPU and CUDA
-  // backends, as before AnalysisFast was introduced)
+  // pre-built model collection (see ComputationModel.cpp). The defaults, with non-negative
+  // coefficients: OpenBLAS with 1 thread and with 16 threads, CUDA, Metal
+  static const ComputationModel model_OpenBlas_Ryzen7_3700X;
+  static const ComputationModel model_OpenBlas_Ryzen7_3700X_16t;
+  static const ComputationModel model_Cuda135_2080Ti;
+  static const ComputationModel model_Metal_CI_paravirtual;
+  // the defaults of the previous versions (unconstrained fits, with negative coefficients: not
+  // usable by AnalysisFast), to reproduce their analysis with AnalysisExact
   static const ComputationModel model_OpenBlas_i7_1185g7;
   static const ComputationModel model_Cuda117_2080Ti;
-  // non-negative versions of the above (see ComputationModel.cpp), used by AnalysisFast
-  static const ComputationModel model_OpenBlas_i7_1185g7_nonneg;
-  static const ComputationModel model_Cuda117_2080Ti_bounded;
-  static const ComputationModel model_Metal_CI_paravirtual;
 };
 
 }  // namespace BaSpaCho

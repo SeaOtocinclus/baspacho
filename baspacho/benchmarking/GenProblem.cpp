@@ -8,10 +8,10 @@
 // Generates synthetic block-sparse problems (see generatorHelp in ProblemGen.cpp): one from a
 // spec, or the specs of a random suite of problems resembling real ones. The problems are written
 // as text files (InitBench -blk), the specs can also be given directly to InitBench -gen.
+#include <algorithm>
 #include <cstdio>
 #include <iostream>
 #include <stdexcept>
-#include <algorithm>
 #include <string>
 #include <vector>
 #include "baspacho/benchmarking/ProblemGen.h"
@@ -63,12 +63,18 @@ int main(int argc, char* argv[]) {
         if (i + 1 >= argc) throw runtime_error("missing value for " + a);
         return argv[++i];
       };
-      if (a == "-gen") spec = next();
-      else if (a == "-out") out = next();
-      else if (a == "-suite") suite = stoll(next());
-      else if (a == "-seed") seed = stoull(next());
-      else if (a == "-scale") scale = stod(next());
-      else if (a == "-outdir") outDir = next();
+      if (a == "-gen")
+        spec = next();
+      else if (a == "-out")
+        out = next();
+      else if (a == "-suite")
+        suite = stoll(next());
+      else if (a == "-seed")
+        seed = stoull(next());
+      else if (a == "-scale")
+        scale = stod(next());
+      else if (a == "-outdir")
+        outDir = next();
       else {
         help();
         return a == "-h" ? 0 : 1;

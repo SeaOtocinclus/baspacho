@@ -23,8 +23,7 @@ EliminationTree::EliminationTree(const vector<int64_t>& paramSize, const SparseS
                                  const ComputationModel* compMod)
     : paramSize(paramSize),
       ss(ss),
-      compMod(compMod ? *compMod : ComputationModel::model_OpenBlas_i7_1185g7),
-      optCompMod(compMod ? *compMod : ComputationModel::model_OpenBlas_i7_1185g7_nonneg) {
+      compMod(compMod ? *compMod : ComputationModel::model_OpenBlas_Ryzen7_3700X) {
   BASPACHO_CHECK_EQ(paramSize.size(), ss.ptrs.size() - 1);
 }
 
@@ -675,7 +674,7 @@ void EliminationTree::computeMergesOptimized() {
   int64_t ord = ss.order();
   // a model with negative coefficients predicts negative or decreasing times for some (large)
   // operations, which the optimization would exploit (eg. merging everything into a dense lump)
-  BASPACHO_CHECK(optCompMod.isNonNegative());
+  BASPACHO_CHECK(compMod.isNonNegative());
 
   // starting partitions (span level): the (capped) fundamental and the relaxed supernodes. The
   // nodes of the optimization are their intersections (connected subtrees: their intersections
@@ -724,7 +723,7 @@ void EliminationTree::computeMergesOptimized() {
   double bestCost = 0;
   bool first = true;
   for (auto& st : starts) {
-    MergeOptimizer o(optCompMod, in.parent, in.size, in.rows, in.canMerge, in.sparse, in.colBoards);
+    MergeOptimizer o(compMod, in.parent, in.size, in.rows, in.canMerge, in.sparse, in.colBoards);
     replay(o, st);
     o.steepest();
     if (first || o.total < bestCost) {

@@ -59,29 +59,35 @@ limited range of sizes have such regions.
 `ComputationModel::isNonNegative()` checks this. Fast refuses a model with negative
 coefficients, and Auto falls back to Exact with it.
 
-Pre-built models (`ComputationModel.cpp`):
+Pre-built models (`ComputationModel.cpp`), all with non-negative coefficients and fitted as in
+section 3:
 
-* `model_OpenBlas_i7_1185g7` and `model_Cuda117_2080Ti`, the original fits (with negative
-  coefficients). Exact uses them by default on the CPU and CUDA backends, as before Fast was
-  introduced;
-* `model_OpenBlas_i7_1185g7_nonneg`, used by Fast on the CPU backends: the original i7 model
-  refitted with non-negative coefficients;
-* `model_Cuda117_2080Ti_bounded`, used by Fast on CUDA (only when requested, see below): the
-  original CUDA model with its negative coefficients zeroed and the flop terms set to assumed FP64
-  rates. This is an assumption, not a fit, so refit it on real hardware;
-* `model_Metal_CI_paravirtual`, the Metal default: fitted by `MetalComputationModelTest` on the
-  paravirtualized GPU of the GitHub macOS runners.
+* `model_OpenBlas_Ryzen7_3700X`, fitted on a Ryzen 7 3700X (8 cores) with OpenBLAS and one
+  thread;
+* `model_OpenBlas_Ryzen7_3700X_16t`, the same machine with 16 threads. With threads, the small
+  operations pay for the threading of the BLAS library and the large ones are much cheaper per
+  flop, so the two models lead to different supernodes, and each is a bad choice in the regime
+  of the other (section 5);
+* `model_Cuda135_2080Ti`, fitted on an RTX 2080 Ti in double precision;
+* `model_Metal_CI_paravirtual`, fitted by `MetalComputationModelTest` on the paravirtualized GPU
+  of the GitHub macOS runners.
 
-The model is selected with `Settings::computationModel`; when unset, the default of the backend
-and analysis is used.
+The model is selected with `Settings::computationModel`. When it is unset,
+`defaultComputationModel(backend, numThreads)` is used: the model of the backend, and on the CPU the 16-thread model when `Settings::numThreads`
+is above 4, the single-thread one otherwise (the measured crossover is between 4 and 8 threads,
+section 5).
+
+`model_OpenBlas_i7_1185g7` and `model_Cuda117_2080Ti` are the defaults of the previous versions,
+unconstrained fits with negative coefficients. They are kept to reproduce the previous analysis
+(with `AnalysisExact`).
 
 ## 3. Fitting a model to a machine
 
 Timings vary a lot between machines (cache sizes, memory bandwidth, BLAS library, threads), so a
 model is only valid on the machine it was fitted on.
 
-1. **Collect** the timings of the operations of real factorizations, using single-threaded BLAS
-   if that is how you will run:
+1. **Collect** the timings of the operations of real factorizations, with the threads you will
+   run with (`-t` sets `Settings::numThreads`; the BLAS library has its own setting):
    ```
    OPENBLAS_NUM_THREADS=1 build/baspacho/benchmarking/InitBench -mtx problem.mtx -t 1 -reps 2 \
        -collect samples.txt
@@ -97,12 +103,17 @@ model is only valid on the machine it was fitted on.
    build/baspacho/benchmarking/FitModel samples.txt [more.txt ...] -out model.txt
    ```
    This calls `fitComputationModel`:
-   * non-negative least squares (Lawson–Hanson) on the relative errors
-     `Σ ((est − t) / t)²`, or with `-time` on `Σ (est − t)² / t`, which weights each sample by
-     its time, since the factorization time is a sum;
+   * non-negative least squares (Lawson–Hanson) on `Σ (est − t)² / est`, the relative errors
+     weighted by the time, since the factorization time is a sum (`-relative` fits the plain
+     relative errors, `Σ ((est − t) / est)²`);
+   * the weights use the estimate of the previous round instead of the measured time
+     (iteratively reweighted). Weights that depend only on the shape of the operation make the
+     fit converge to the mean time of each shape, so the estimated total of each operation
+     matches the measured one. Weighting by the measured time instead gives a harmonic-like
+     mean, which underestimates the totals when the timings are spread;
    * the columns are scaled for conditioning;
    * samples off by more than a factor 4 from the fit, for instance because the process was
-     descheduled, are rejected, and the fit is repeated.
+     descheduled, are rejected at each round.
 
    It prints, for each operation:
    * the median relative error;
@@ -130,8 +141,9 @@ column counts give the number of rows, in blocks and in scalars, of each column 
 They are computed in `O(nnz(A) α)` (Gilbert–Ng–Peyton), without building the factor's structure.
 
 `Settings::analysis` selects one of the analyses below. The default, `AnalysisAuto`, is Fast on
-the CPU backends, and Exact on the GPU backends (Fast has not been validated on GPU hardware) or
-when the given model has negative coefficients.
+the CPU backends, and Exact on the GPU backends or when the given model has negative
+coefficients. On CUDA, Fast gives the same factorization times as Exact with a slower analysis
+(section 5); on Metal it has not been validated on hardware.
 
 ### Relaxed (`AnalysisRelaxed`)
 Relaxed amalgamation in the style of CHOLMOD, with larger sizes. A child is merged into its parent
@@ -183,52 +195,70 @@ procedure is no better: it then refuses the steps of the merge chains and under-
 
 ## 5. How well this works
 
-The figures below are for a suite of BAL bundle adjustment, SE-Sync pose graph, SuiteSparse FEM
-problems, and synthetic 2D/3D grids, kNN meshes, SLAM, power-law, banded and random graphs.
+Measured on a Ryzen 7 3700X (8 cores, OpenBLAS 0.3.32) and an RTX 2080 Ti (CUDA 13.5, double
+precision), on 72 problems: 18 BAL bundle adjustment problems, 8 pose graphs, 7 FEM matrices
+(bcsstk) and 39 synthetic problems of `GenProblem -suite` (grids, tori, rings, disks, kNN meshes,
+bundle adjustment, pose graphs, power-law and banded graphs, with random connections and block
+sizes). The figures are geometric means of the time relative to the defaults of the previous
+version (Exact with `model_OpenBlas_i7_1185g7` or `model_Cuda117_2080Ti`), with the range over
+the problems, restricted to the 64-65 problems that factor in at least 20 ms. All the analyses
+use the default model of the configuration.
 
-**Measured on a CPU** (a 4-core VPS, single thread), geometric means relative to Exact, with the
-range over the problems.
+| | | Relaxed | Exact | Fast |
+|---|---|---|---|---|
+| CPU, 1 thread | analysis | 0.55 | 0.99 | 0.98 [0.33, 2.61] |
+| | factorization | 0.92 [0.32, 1.03] | 0.93 [0.57, 1.05] | **0.90** [0.28, 1.03] |
+| CPU, 16 threads | analysis | 0.58 | 1.02 | 1.11 [0.36, 2.87] |
+| | factorization | 1.00 [0.51, 1.91] | 0.92 [0.49, 2.01] | **0.83** [0.46, 1.20] |
+| CUDA | analysis | 0.54 | 1.03 | 1.33 [0.39, 7.98] |
+| | factorization | 1.06 [0.68, 1.68] | **0.93** [0.76, 1.21] | 0.91 [0.75, 1.21] |
 
-With the default models (`AnalysisAuto`, ie. Fast with `model_OpenBlas_i7_1185g7_nonneg`, against
-Exact with `model_OpenBlas_i7_1185g7`), 39 problems:
+* **Fast** gives the fastest factorizations on the CPU, and the most reliable: with one thread
+  no problem is more than 3% slower than before, with 16 threads 4 problems of 65 are more than
+  5% slower (and 53 more than 5% faster). Its analysis takes about as long as Exact's on
+  average: much less on 3D problems, up to 2.9x more on trajectory-like problems (rings, bands),
+  where the optimization of the merges dominates.
+* **Exact** gains from the new models too, since most of the difference with the previous
+  version comes from the model: the previous CPU model made bad choices on some problems (large
+  bundle adjustment, rings). With 16 threads it is less reliable than Fast (14 problems of 65
+  more than 5% slower than before).
+* **Relaxed** has the fastest analysis, about half the time, and with one thread its
+  factorizations are nearly as fast as Fast's. It does not adapt to the machine: with 16
+  threads and on CUDA it is no better than the previous version on average, and up to 1.9x
+  slower.
+* On **CUDA**, Fast and Exact produce equivalent factorizations with the fitted model, and
+  Fast's analysis is slower (the fixed costs of the GPU operations make many more merges
+  worth evaluating), which is why Auto keeps Exact there. Both are slower than before on
+  trajectory-like problems (up to 1.21x), where Relaxed is faster (down to 0.68x): the
+  model underestimates what merging saves in that regime.
 
-| | Exact | Fast |
-|---|---|---|
-| analysis time | 1 | 0.80 [0.08, 2.19] |
-| factorization time | 1 | 0.96 [0.50, 1.30] |
+**The model must match the threads.** Factorization time of Fast relative to the previous
+default, with the two CPU models (72 problems):
 
-Fast's analysis is much faster on 3D problems (0.08x on a 40³ grid), and slower on some 2D and
-sequential ones, all under a second. Its factorizations are within ±15% of Exact's on 25 of the 39
-problems, with the largest gain on large bundle adjustment problems (0.50x on BAL with 961 cameras).
+| threads (`Settings::numThreads` and OpenBLAS) | 1 | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|
+| `model_OpenBlas_Ryzen7_3700X` (1 thread) | **0.90** | **0.92** | **0.95** | 1.00 | 1.05 |
+| `model_OpenBlas_Ryzen7_3700X_16t` | 1.14 | 1.10 | 1.03 | **0.92** | **0.84** |
 
-With a model fitted on that machine driving all the analyses, 37 problems:
+This is the largest effect measured here, larger than the differences between the analyses. The
+default follows `Settings::numThreads` (which is 16 by default, whatever the machine), but the
+setting of the BLAS library (eg.
+`OPENBLAS_NUM_THREADS`) matters as much, and so do the number of cores and the library: for the
+best results fit a model on the target configuration (section 3).
 
-| | Relaxed | Exact | Fast |
-|---|---|---|---|
-| analysis time | 0.45 | 1 | 0.85 |
-| factorization time | 0.95 [0.67, 1.78] | 1 | 1.00 [0.69, 1.22] |
-| factorization time estimated by the model | 1.12 | 1 | 0.96 |
+**Model accuracy.** The models were fitted on 5 to 8 million operations each. They reproduce
+the total time of each operation type exactly (by construction of the fit), with median relative
+errors on single operations of 9-35% (the largest for the assembly). On whole factorizations with
+one thread, the estimate is 0.95-0.98x the measured time (geometric mean) and within [0.8, 1.25]
+of it on 51-54 of 64 problems, with range [0.32, 1.37]: the worst cases are problems with
+hundreds of sparse elimination ranges, whose overheads the model does not describe. With threads
+the operations of different lumps overlap, and the sum of their times no longer estimates the
+wall time.
 
-Relaxed is the fastest analysis and its factorizations are as fast on average, but it has bad
-cases on large bundle adjustment problems (1.78x on a BAL problem with 961 cameras), and it
-needs more memory on some.
-
-**According to the models**, Fast's factorization takes 0.87x Exact's time with the default CPU
-model, 0.96x with the model fitted on the test machine, 0.97x with the CUDA bounded model and
-0.88x with the Metal CI model (geometric means over 38 problems). But on the CPU the real times
-are the same within noise:
-
-* The model's error on a whole partition is ±10–25%, and it depends on the shapes of the
-  operations the partition uses. For example, thin syrk/gemm and large assemblies are
-  underestimated in some regimes.
-* That error is larger than the gains, and the optimizer selects exactly the shapes where the
-  model is optimistic.
-
-Model-driven merges therefore pay off only as far as the model is accurate on the machine.
-Collect samples from the partitions the analysis produces, refit, and check the
-estimate/measured ratio as in section 3. On the GPU backends, where the operations have a larger
-fixed cost, the potential gain is larger, but nothing has been measured on GPU hardware yet:
-that is why Auto keeps Exact there.
+On a different machine (a 4-core VPS, single thread) with the models fitted there, the three
+analyses gave the same factorization times within noise (Relaxed 0.95x, Fast 1.00x of Exact): the
+model's error on a whole partition (10-25%) was larger than the gains. Model-driven merges pay off
+as far as the model is accurate on the machine.
 
 A more thorough optimization of the merges (on single parameters, from more starting points,
 with iterated local search) was tried and found partitions within 0.6% of Fast's according to

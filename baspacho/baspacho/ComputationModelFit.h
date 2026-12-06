@@ -45,16 +45,19 @@ struct ComputationModelFitStats {
 };
 
 // Fits the parameters of each operation's model (including the per-element `asmbl` term) by
-// non-negative least squares on the relative errors, sum_i ((est_i - t_i) / t_i)^2, or with
-// `timeWeighted` on sum_i (est_i - t_i)^2 / t_i (relative errors weighted by the time, as the
-// factor time is a sum). Non-negative coefficients keep every estimate positive and increasing
-// in each size, also outside the range of the samples, which the optimization of the merges
-// would otherwise exploit. The samples off by more than `outlierRatio` from the fit (eg. the
-// process descheduled) are rejected, and the fit repeated (`rounds` times).
+// non-negative least squares on the relative errors weighted by the time (`timeWeighted`, the
+// default: the factor time is a sum, and the estimated total of each operation then matches the
+// measured one), or on the plain relative errors. The errors are relative to the
+// fitted estimate (iteratively reweighted, `rounds` times), not to the measured time, so that
+// the fit matches the mean time of the operations of each shape and the estimated totals are
+// not biased when the timings are spread. Non-negative coefficients keep every estimate
+// positive and increasing in each size, also outside the range of the samples, which the
+// optimization of the merges would otherwise exploit. The samples off by more than
+// `outlierRatio` from the fit (eg. the process descheduled) are rejected at each round.
 // `stats`, if not null: potrf, trsm, syge, asmbl.
 ComputationModel fitComputationModel(const ComputationModelSamples& samples,
-                                     bool timeWeighted = false, double outlierRatio = 4.0,
-                                     int rounds = 4, ComputationModelFitStats* stats = nullptr);
+                                     bool timeWeighted = true, double outlierRatio = 4.0,
+                                     int rounds = 6, ComputationModelFitStats* stats = nullptr);
 
 // the model as a C++ initializer (as in ComputationModel.cpp), and as the plain list of its 21
 // parameters (potrf 4, trsm 6, syge 6, asmbl 4, asmbl per element 1)

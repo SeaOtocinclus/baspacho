@@ -32,28 +32,44 @@ const ComputationModel ComputationModel::model_Cuda117_2080Ti{
 // The models above were fitted on measured operations of limited size, and with unconstrained
 // least squares: outside of that range they can predict negative times, or times decreasing with
 // a size (model_OpenBlas_i7_1185g7 for thin syrk/gemm, eg. m = n = 3), or impossible flop rates
-// (model_Cuda117_2080Ti: 31 TFlop/s for a 512^3 gemm, ie. large operations almost free). The
-// optimization of the merges (Settings::analysis) exploits such artifacts, so the defaults are:
+// (model_Cuda117_2080Ti: 31 TFlop/s for a 512^3 gemm, ie. large operations almost free). They are
+// kept to reproduce the analysis of previous versions (AnalysisExact only: the optimization of
+// the merges of AnalysisFast needs non-negative coefficients). The defaults are the models below,
+// fitted with FitModel (non-negative least squares, see doc/analysis.md) on the operations of
+// the factorization of 72 problems (bundle adjustment, pose graphs, FEM, synthetic), with the
+// partitions of the Exact, Fast and Relaxed analyses.
 
-// model_OpenBlas_i7_1185g7 refitted with non-negative coefficients on its own estimates for the
-// operation shapes of the factorization of a suite of problems (within 1-2% of the original for
-// trsm/syge, 10% for potrf, on those shapes)
-const ComputationModel ComputationModel::model_OpenBlas_i7_1185g7_nonneg{
-    {6.384388371331e-08, 0.000000000000e+00, 3.374979883305e-09, 9.640686449177e-12},
-    {1.298557946746e-06, 6.345303896130e-07, 0.000000000000e+00, 2.147148800184e-09,
-     1.120748012072e-09, 2.709246835056e-11},
-    {3.514174468363e-07, 9.535069066619e-10, 5.405521756144e-10, 0.000000000000e+00,
-     9.951331270303e-10, 2.932205754931e-11},
-    {3.069607518267e-07, 3.763778311956e-08, 1.991443920636e-07, 3.788938150549e-09}};
+// Ryzen 7 3700X (8 cores), OpenBLAS 0.3.32, 1 thread
+const ComputationModel ComputationModel::model_OpenBlas_Ryzen7_3700X{
+    {0, 3.4744717043810381e-08, 2.6295682386287906e-09, 6.5183691102394492e-12},
+    {0, 3.7638985015636396e-08, 3.8877671093905881e-10, 9.2789349560602178e-09,
+     1.6200968851231907e-09, 8.6940230727850661e-11},
+    {2.7397713708585072e-07, 0, 2.8904008966380278e-10, 0, 1.2706713168162757e-09,
+     3.1284950103463165e-11},
+    {2.1008416970996541e-07, 3.1531701409496022e-08, 0, 2.0689300195007033e-09},
+    7.8529992517145101e-10};
 
-// model_Cuda117_2080Ti with the negative coefficients set to zero, and the flop terms bounded by
-// the FP64 rate of a 2080Ti (0.4 TFlop/s for gemm, 0.3 for trsm and potrf: an assumption, not
-// a fit)
-const ComputationModel ComputationModel::model_Cuda117_2080Ti_bounded{
-    {1.826148710881364949e-05, 4.44453427795126131e-06, 4.824038596816424795e-09, 1.1e-12},
-    {2.252999933361577123e-06, 0, 5.719994050518756252e-10, 0, 1.167012989682758675e-10, 3.3e-12},
-    {4.55174422740625352e-06, 8.155647192215145375e-11, 0, 1.054095249414374123e-08, 0, 5e-12},
-    {1.975089750288875748e-06, 0, 0, 1.745285595679570848e-13}};
+// same machine, 16 threads (Settings::numThreads and OpenBLAS): small operations pay the
+// threading of OpenBLAS, large ones are up to ~10x cheaper per flop
+const ComputationModel ComputationModel::model_OpenBlas_Ryzen7_3700X_16t{
+    {0, 7.9107052192269172e-08, 2.8960741070827058e-09, 7.5581295514929885e-13},
+    {1.6625880785209847e-05, 0, 1.0332764334691351e-09, 0, 4.5776101568034351e-09,
+     1.8097599125860753e-11},
+    {0, 4.6469442274108477e-08, 6.321299929484817e-10, 0, 1.0191310974418159e-09,
+     2.6982628849994842e-12},
+    {0, 7.9967044131707437e-07, 0, 0},
+    6.8025745631584244e-10};
+
+// RTX 2080 Ti, CUDA 13.5 (cuSOLVER/cuBLAS, double precision), times with the stream
+// synchronized after each operation
+const ComputationModel ComputationModel::model_Cuda135_2080Ti{
+    {0, 1.9322631686412335e-06, 2.6773350602560803e-09, 4.9732399799803372e-13},
+    {0, 1.8531159335541778e-06, 2.5739164212566874e-09, 0, 3.6642648837045205e-10,
+     1.8503351131023296e-12},
+    {3.2770172910996563e-05, 2.530356550386225e-08, 0, 5.3568489147863942e-07, 0,
+     3.7780184170089074e-12},
+    {2.1976113267303551e-05, 0, 1.4158201243639544e-08, 0},
+    1.7431282974279957e-10};
 
 // fitted by MetalComputationModelTest (non-negative least squares) on a GitHub macos-15 runner
 // (paravirtualized Apple GPU), without the fixed cost of a command buffer (~0.5ms there, shared by

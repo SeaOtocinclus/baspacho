@@ -759,6 +759,25 @@ BackendType detectBestBackend() {
   return BackendFast;
 }
 
+const ComputationModel& defaultComputationModel(BackendType backend, int numThreads) {
+  if (backend == BackendAuto) {
+    backend = detectBestBackend();
+  }
+  if (backend == BackendMetal) {
+    return ComputationModel::model_Metal_CI_paravirtual;
+  }
+  if (backend == BackendCuda) {
+    return ComputationModel::model_Cuda135_2080Ti;
+  }
+  // the threads change the costs of the BLAS operations (small ones pay for the threading, large
+  // ones are cheaper per flop), and a model fitted with one thread does not fit many (and
+  // conversely): on the machine of the fits the single-thread model gives the faster
+  // factorizations up to 4 threads, the 16-thread one from 8 (see doc/analysis.md)
+  return backend == BackendFast && numThreads > 4
+             ? ComputationModel::model_OpenBlas_Ryzen7_3700X_16t
+             : ComputationModel::model_OpenBlas_Ryzen7_3700X;
+}
+
 OpsPtr getBackend(const Settings& settings) {
   BackendType backend = settings.backend;
 
@@ -889,8 +908,9 @@ SolverPtr createSolver(const Settings& settings, const std::vector<int64_t>& par
   timer.mark("permuteBR");
 
   // the analysis: Auto is Fast on the CPU backends, Exact (the previous analysis) on the GPU
-  // backends, whose model is not validated on hardware, and with a given model that Fast cannot
-  // use (negative coefficients, as the original fits)
+  // backends (where Fast gives the same factor time with a slower analysis on CUDA, and is not
+  // validated on Metal hardware), and with a given model that Fast cannot use (negative
+  // coefficients, as the defaults of the previous versions)
   BackendType backend = settings.backend == BackendAuto ? detectBestBackend() : settings.backend;
   bool gpu = backend == BackendCuda || backend == BackendMetal;
   AnalysisMode analysis = settings.analysis;
@@ -899,17 +919,10 @@ SolverPtr createSolver(const Settings& settings, const std::vector<int64_t>& par
     analysis = !gpu && modelOk ? AnalysisFast : AnalysisExact;
   }
 
-  // computation model of the backend, if not provided: Exact uses the original fits as before
-  // (model_Metal_CI_paravirtual on Metal), Fast needs non-negative coefficients
+  // computation model of the backend, if not provided
   const ComputationModel* compModel = settings.computationModel;
   if (!compModel) {
-    bool fast = analysis == AnalysisFast;
-    compModel = backend == BackendMetal ? &ComputationModel::model_Metal_CI_paravirtual
-                : backend == BackendCuda
-                    ? (fast ? &ComputationModel::model_Cuda117_2080Ti_bounded
-                            : &ComputationModel::model_Cuda117_2080Ti)
-                    : (fast ? &ComputationModel::model_OpenBlas_i7_1185g7_nonneg
-                            : &ComputationModel::model_OpenBlas_i7_1185g7);
+    compModel = &defaultComputationModel(backend, settings.numThreads);
   }
 
   // compute as ordinary elimination tree on br-corner

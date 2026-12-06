@@ -171,7 +171,8 @@ implementation in SuiteSparse instead of Eigen.
 ## Symbolic analysis and computation models
 The symbolic analysis (`createSolver`) groups the parameters into supernodes choosing the merges
 that minimize the factorization time estimated by a computation model of the dense operations.
-The trade-offs change a lot with the architecture, the BLAS library and the number of threads, so
+The default models were fitted on a desktop CPU (with one and with 16 threads) and on a CUDA GPU.
+The trade-offs change with the architecture, the BLAS library and the number of threads, so
 for the best results a model should be fitted on the target machine. How the analyses work, how
 the model is used, and how to fit one (`InitBench -collect`, `FitModel`) is explained in
 [doc/analysis.md](doc/analysis.md).
@@ -206,6 +207,20 @@ can also be used as a numerical check. It also compares analyses by the factoriz
 estimated by computation models without factoring (`-model cpu,file:model.txt -modes
 exact,fast,relaxed`), and collects the timings for fitting a model (`-collect`, see
 [doc/analysis.md](doc/analysis.md)).
+
+### `GenProblem`
+Generates synthetic block-sparse problems resembling real ones: 2D/3D grids, tori, rings (closed
+trajectories), disks, kNN meshes, bundle adjustment with locality, pose graphs with loop closures,
+power-law and banded graphs, with a variable block size per vertex (`bs=1-12`), random extra
+connections to nearby (`near=`) or arbitrary (`far=`) vertices, removed connections (`drop=`) and
+vertices connected to a fraction of all the others (`hubs=`, eg. calibration parameters):
+```
+build/baspacho/benchmarking/GenProblem -gen ring:20000:2:near=0.1:far=0.001:bs=1-12 -out ring.blk
+build/baspacho/benchmarking/GenProblem -suite 40 -seed 7 -outdir problems/
+```
+`-suite` prints the specs of random problems of all the families (and writes their files).
+`InitBench` reads the files (`-blk ring.blk`) or generates the problem itself (`-gen spec`); see
+`GenProblem -h` for the generators and their options.
 
 ### `BAL_bench`
 It's possible to benchmark on a bundle-adjustment problem from

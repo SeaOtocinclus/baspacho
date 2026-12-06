@@ -438,8 +438,7 @@ __global__ void assemble_kernel(int64_t numBlockRows, int64_t numBlockCols, int6
 
 template <typename T>
 struct CudaNumericCtx : NumericCtx<T> {
-  CudaNumericCtx(const CudaSymbolicCtx& sym, int64_t bufSize, int64_t numSpans)
-      : sym(sym) {
+  CudaNumericCtx(const CudaSymbolicCtx& sym, int64_t bufSize, int64_t numSpans) : sym(sym) {
     devTempBuffer.resizeToAtLeast(bufSize);
     devSpanToChainOffset.resizeToAtLeast(numSpans);
   }

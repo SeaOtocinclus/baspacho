@@ -281,13 +281,14 @@ static const ComputationModel* namedModel(const string& name) {
     }
     return m.get();
   }
-  if (name == "cpu") return &ComputationModel::model_OpenBlas_i7_1185g7;
-  if (name == "cuda") return &ComputationModel::model_Cuda117_2080Ti;
+  if (name == "cpu") return &ComputationModel::model_OpenBlas_Ryzen7_3700X;
+  if (name == "cpu-mt") return &ComputationModel::model_OpenBlas_Ryzen7_3700X_16t;
+  if (name == "cuda") return &ComputationModel::model_Cuda135_2080Ti;
   if (name == "metal") return &ComputationModel::model_Metal_CI_paravirtual;
-  if (name == "cpu-nonneg") return &ComputationModel::model_OpenBlas_i7_1185g7_nonneg;
-  if (name == "cuda-bounded") return &ComputationModel::model_Cuda117_2080Ti_bounded;
+  if (name == "cpu-legacy") return &ComputationModel::model_OpenBlas_i7_1185g7;
+  if (name == "cuda-legacy") return &ComputationModel::model_Cuda117_2080Ti;
   throw runtime_error("unknown model " + name +
-                      " (cpu, cuda, metal, cpu-nonneg, cuda-bounded, file:path)");
+                      " (cpu, cpu-mt, cuda, metal, cpu-legacy, cuda-legacy, file:path)");
 }
 
 // for each model: analysis (exact with that model, and fast) and estimated factor time
@@ -479,7 +480,9 @@ static void help() {
        << "  -gen spec     synthetic problem (eg. knn3d:20000:8:3, see GenProblem -h)\n"
        << "  -blk f        problem written by GenProblem\n"
        << "  -model list   only analysis, factor time estimated by the computation models in the\n"
-       << "                comma separated list (cpu, cuda, metal, file:path), exact and fast\n"
+       << "                comma separated list (cpu, cpu-mt, cuda, metal, cpu-legacy, "
+          "cuda-legacy,\n"
+       << "                file:path), exact and fast\n"
        << "  -cm name      computation model of the analysis in factor runs (and its estimate)\n"
        << "  -analysis a   fast, exact or relaxed (default auto)\n"
        << "  -modes list   analyses compared by -model (default exact,fast)\n"
@@ -502,7 +505,8 @@ static int run(int argc, char* argv[]) {
     if (a == "-bal") bal = next();
     else if (a == "-g2o") g2o = next();
     else if (a == "-mtx") mtx = next();
-    else if (a == "-blk") blk = next();
+    else if (a == "-blk")
+      blk = next();
     else if (a == "-grid3d") gridN = stoi(next()), gridBs = stoi(next());
     else if (a == "-gen")
       genSpec = next();
@@ -546,7 +550,8 @@ static int run(int argc, char* argv[]) {
   if (!bal.empty()) p = loadBal(bal, 9, 3), p.name = bal;
   else if (!g2o.empty()) p = loadG2o(g2o), p.name = g2o;
   else if (!mtx.empty()) p = loadMtx(mtx, maxbs), p.name = mtx;
-  else if (!blk.empty()) p = loadProblem(blk);
+  else if (!blk.empty())
+    p = loadProblem(blk);
   else if (gridN > 0) {
     p = generateProblem("grid3d:" + to_string(gridN) + ":" + to_string(gridBs));
     p.name = "grid3d_" + to_string(gridN) + "_bs" + to_string(gridBs);

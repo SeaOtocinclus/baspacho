@@ -87,8 +87,7 @@ struct EliminationTree {
   // init data
   std::vector<int64_t> paramSize;
   const SparseStructure& ss;  // input
-  const ComputationModel& compMod;     // the given model, or model_OpenBlas_i7_1185g7
-  const ComputationModel& optCompMod;  // (computeMergesOptimized) or model_..._nonneg
+  const ComputationModel& compMod;  // the given model, or model_OpenBlas_Ryzen7_3700X
 
   // generated data, buildTree
   std::vector<int64_t> parent;
