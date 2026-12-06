@@ -386,6 +386,18 @@ struct Batched {
   }
 };
 
+// spanToChainOffset[span] = offset of the chain of row `span` in the target lump's column, for the
+// chains [chainBegin, chainEnd) of the column (entries of other spans are left as they are)
+__global__ static void spanToChainOffset_kernel(const int64_t* chainRowSpan,
+                                                const int64_t* chainData,
+                                                int64_t* spanToChainOffset, int64_t chainBegin,
+                                                int64_t chainEnd) {
+  int64_t i = chainBegin + (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < chainEnd) {
+    spanToChainOffset[chainRowSpan[i]] = chainData[i];
+  }
+}
+
 template <typename TT, typename B>
 __global__ void assemble_kernel(int64_t numBlockRows, int64_t numBlockCols, int64_t rectRowBegin,
                                 int64_t srcRectWidth, int64_t dstStride,
@@ -427,9 +439,9 @@ __global__ void assemble_kernel(int64_t numBlockRows, int64_t numBlockCols, int6
 template <typename T>
 struct CudaNumericCtx : NumericCtx<T> {
   CudaNumericCtx(const CudaSymbolicCtx& sym, int64_t bufSize, int64_t numSpans)
-      : spanToChainOffset(numSpans), sym(sym) {
+      : sym(sym) {
     devTempBuffer.resizeToAtLeast(bufSize);
-    devSpanToChainOffset.resizeToAtLeast(spanToChainOffset.size());
+    devSpanToChainOffset.resizeToAtLeast(numSpans);
   }
 
   virtual ~CudaNumericCtx() override {}
@@ -492,15 +504,25 @@ struct CudaNumericCtx : NumericCtx<T> {
                             int64_t offset) override;
 
   virtual void prepareAssemble(int64_t targetLump) override {
-    const CoalescedBlockMatrixSkel& skel = sym.skel;
+    // the offsets are set on the device, by the first `assemble` into this lump (if any): copying
+    // the array of all the spans from the host for every lump is quadratic in the problem size
+    pendingTargetLump = targetLump;
+  }
 
-    // FIXME: compute on CPU and copy, not ideal
-    for (int64_t i = skel.chainColPtr[targetLump], iEnd = skel.chainColPtr[targetLump + 1];
-         i < iEnd; i++) {
-      spanToChainOffset[skel.chainRowSpan[i]] = skel.chainData[i];
+  void setSpanToChainOffset() {
+    if (pendingTargetLump < 0) {
+      return;
     }
-    cuCHECK(cudaMemcpy(devSpanToChainOffset.ptr, spanToChainOffset.data(),
-                       spanToChainOffset.size() * sizeof(int64_t), cudaMemcpyHostToDevice));
+    const CoalescedBlockMatrixSkel& skel = sym.skel;
+    int64_t chainBegin = skel.chainColPtr[pendingTargetLump];
+    int64_t chainEnd = skel.chainColPtr[pendingTargetLump + 1];
+    pendingTargetLump = -1;
+    int wgs = 32;
+    int numGroups = (chainEnd - chainBegin + wgs - 1) / wgs;
+    if (numGroups > 0) {
+      spanToChainOffset_kernel<<<numGroups, wgs>>>(sym.devChainRowSpan.ptr, sym.devChainData.ptr,
+                                                   devSpanToChainOffset.ptr, chainBegin, chainEnd);
+    }
   }
 
   virtual void assemble(T* data, int64_t rectRowBegin,
@@ -508,6 +530,7 @@ struct CudaNumericCtx : NumericCtx<T> {
                         int64_t srcColDataOffset, int64_t srcRectWidth, int64_t numBlockRows,
                         int64_t numBlockCols) override {
     auto timer = sym.asmblStat.instance<CudaSyncOps>(sizeof(T), numBlockRows, numBlockCols);
+    setSpanToChainOffset();
     const int64_t* pChainRowsTillEnd = sym.devChainRowsTillEnd.ptr + srcColDataOffset;
     const int64_t* pToSpan = sym.devChainRowSpan.ptr + srcColDataOffset;
     const int64_t* pSpanToChainOffset = devSpanToChainOffset.ptr;
@@ -523,7 +546,7 @@ struct CudaNumericCtx : NumericCtx<T> {
   DevMirror<T> devTempBuffer;
   DevMirror<int> devPotrfSingIndex;
   DevMirror<int64_t> devSpanToChainOffset;
-  vector<int64_t> spanToChainOffset;
+  int64_t pendingTargetLump = -1;  // set by prepareAssemble
 
   const CudaSymbolicCtx& sym;
 };
@@ -628,13 +651,13 @@ string printVec(const vector<T>& ints) {
 template <typename T>
 struct CudaNumericCtx<vector<T*>> : NumericCtx<vector<T*>> {
   CudaNumericCtx(const CudaSymbolicCtx& sym, int64_t bufSize, int64_t numSpans, int batchSize)
-      : spanToChainOffset(numSpans), devTempBufs(batchSize, nullptr), sym(sym) {
+      : devTempBufs(batchSize, nullptr), sym(sym) {
     devAllJoinedTempBufs.resizeToAtLeast(bufSize * batchSize);
     for (int i = 0; i < batchSize; i++) {
       devTempBufs[i] = devAllJoinedTempBufs.ptr + bufSize * i;
     }
     devTempBufsDev.load(devTempBufs);
-    devSpanToChainOffset.resizeToAtLeast(spanToChainOffset.size());
+    devSpanToChainOffset.resizeToAtLeast(numSpans);
   }
 
   virtual ~CudaNumericCtx() override {}
@@ -701,15 +724,25 @@ struct CudaNumericCtx<vector<T*>> : NumericCtx<vector<T*>> {
                             int64_t offset) override;
 
   virtual void prepareAssemble(int64_t targetLump) override {
-    const CoalescedBlockMatrixSkel& skel = sym.skel;
+    // the offsets are set on the device, by the first `assemble` into this lump (if any): copying
+    // the array of all the spans from the host for every lump is quadratic in the problem size
+    pendingTargetLump = targetLump;
+  }
 
-    // FIXME: compute on CPU and copy, not ideal
-    for (int64_t i = skel.chainColPtr[targetLump], iEnd = skel.chainColPtr[targetLump + 1];
-         i < iEnd; i++) {
-      spanToChainOffset[skel.chainRowSpan[i]] = skel.chainData[i];
+  void setSpanToChainOffset() {
+    if (pendingTargetLump < 0) {
+      return;
     }
-    cuCHECK(cudaMemcpy(devSpanToChainOffset.ptr, spanToChainOffset.data(),
-                       spanToChainOffset.size() * sizeof(int64_t), cudaMemcpyHostToDevice));
+    const CoalescedBlockMatrixSkel& skel = sym.skel;
+    int64_t chainBegin = skel.chainColPtr[pendingTargetLump];
+    int64_t chainEnd = skel.chainColPtr[pendingTargetLump + 1];
+    pendingTargetLump = -1;
+    int wgs = 32;
+    int numGroups = (chainEnd - chainBegin + wgs - 1) / wgs;
+    if (numGroups > 0) {
+      spanToChainOffset_kernel<<<numGroups, wgs>>>(sym.devChainRowSpan.ptr, sym.devChainData.ptr,
+                                                   devSpanToChainOffset.ptr, chainBegin, chainEnd);
+    }
   }
 
   virtual void assemble(vector<T*>* data, int64_t rectRowBegin,
@@ -720,6 +753,7 @@ struct CudaNumericCtx<vector<T*>> : NumericCtx<vector<T*>> {
     auto timer = sym.asmblStat.instance<CudaSyncOps>(sizeof(T) + data->size() * 100, numBlockRows,
                                                      numBlockCols);
     devPtrsA.load(*data, 0);
+    setSpanToChainOffset();
     const int64_t* pChainRowsTillEnd = sym.devChainRowsTillEnd.ptr + srcColDataOffset;
     const int64_t* pToSpan = sym.devChainRowSpan.ptr + srcColDataOffset;
     const int64_t* pSpanToChainOffset = devSpanToChainOffset.ptr;
@@ -746,7 +780,7 @@ struct CudaNumericCtx<vector<T*>> : NumericCtx<vector<T*>> {
   DevMirror<int> devPotrfSingIndex;
   DevPtrMirror<T> devPtrsA, devPtrsB;
   DevMirror<int64_t> devSpanToChainOffset;
-  vector<int64_t> spanToChainOffset;
+  int64_t pendingTargetLump = -1;  // set by prepareAssemble
 
   const CudaSymbolicCtx& sym;
 };
