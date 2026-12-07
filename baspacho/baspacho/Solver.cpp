@@ -426,9 +426,11 @@ void Solver::internalSolveLtRange(SolveCtx<T>& slvCtx, const T* matData, int64_t
     denseOpsFromLump = 0;
   }
 
+  // the fragmented ops index spans by lump: use them only if every lump up to `upToLump` holds
+  // one span (lumps before `denseOpsFromLump` may hold several, eg. after merging)
   int64_t numSpans = factorSkel.lumpToSpan[upToLump] - factorSkel.lumpToSpan[denseOpsFromLump];
-  if (numSpans == upToLump - denseOpsFromLump && slvCtx.hasFragmentedOps() && nRHS == 1) {
-    BASPACHO_CHECK_EQ(factorSkel.lumpToSpan[denseOpsFromLump], denseOpsFromLump);
+  if (factorSkel.lumpToSpan[denseOpsFromLump] == denseOpsFromLump &&
+      numSpans == upToLump - denseOpsFromLump && slvCtx.hasFragmentedOps() && nRHS == 1) {
     slvCtx.fragmentedSolveLt(matData, denseOpsFromLump, upToLump, vecData);
   } else if (!slvCtx.solveLtRange(matData, denseOpsFromLump, upToLump, vecData, stride)) {
     for (int64_t l = upToLump - 1; l >= denseOpsFromLump; l--) {
@@ -489,9 +491,11 @@ void Solver::addMvFrom(const T* matData, int64_t spanIndex, const T* inVecData, 
 
   int64_t upToLump = factorSkel.lumpStart.size() - 1;
 
+  // the fragmented ops index spans by lump: use them only if every lump up to `upToLump` holds
+  // one span (lumps before `denseOpsFromLump` may hold several, eg. after merging)
   int64_t numSpans = factorSkel.lumpToSpan[upToLump] - factorSkel.lumpToSpan[denseOpsFromLump];
-  if (numSpans == upToLump - denseOpsFromLump && slvCtx->hasFragmentedOps() && nRHS == 1) {
-    BASPACHO_CHECK_EQ(factorSkel.lumpToSpan[denseOpsFromLump], denseOpsFromLump);
+  if (factorSkel.lumpToSpan[denseOpsFromLump] == denseOpsFromLump &&
+      numSpans == upToLump - denseOpsFromLump && slvCtx->hasFragmentedOps() && nRHS == 1) {
     slvCtx->fragmentedMV(matData, inVecData, denseOpsFromLump, upToLump, outVecData, alpha);
     slvCtx->finish();
     return;

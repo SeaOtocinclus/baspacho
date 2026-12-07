@@ -17,6 +17,7 @@
 #include "baspacho/baspacho/Solver.h"
 #include "baspacho/baspacho/SparseStructure.h"
 #include "baspacho/baspacho/Utils.h"
+#include "baspacho/testing/TestingMatGen.h"
 #include "baspacho/testing/TestingUtils.h"
 
 using namespace BaSpaCho;
@@ -745,4 +746,85 @@ TEST(Partial, PartialFragmentedSolveLt_Blas_double) {
 
 TEST(Partial, PartialFragmentedSolveLt_Blas_float) {
   testPartialFragmentedSolveLt_Many<float>([] { return fastOps(); });
+}
+
+// With one right-hand side, partial solves and products use the fragmented ops, which index spans
+// by lump. When lumps hold several spans (the symbolic analysis merges them), every partial op,
+// including an empty one from the last span, must give the same result as with two right-hand
+// sides (an empty one from the end used to fail a check).
+TEST(Partial, OneRhsWithMultiSpanLumps) {
+  auto gen = SparseMatGenerator::genGrid(10, 10, 0.8, 2, 3);
+  gen.addSchurSet(80, 0.05);
+  SparseStructure ss = columnsToCscStruct(gen.columns).transpose();
+  vector<int64_t> paramSize = randomVec(ss.ptrs.size() - 1, 2, 5, 3);
+  SolverPtr solver = createSolver({}, paramSize, ss, {0, 80});
+  const CoalescedBlockMatrixSkel& skel = solver->skel();
+  vector<double> factor = randomData<double>(skel.dataSize(), -1.0, 1.0, 4);
+  skel.damp(factor, 0.0, double(solver->order()) * 1.5);
+  solver->factor(factor.data());
+
+  int64_t numMultiSpanLumps = 0;
+  for (int64_t l = 0; l < skel.numLumps(); l++) {
+    numMultiSpanLumps += skel.lumpToSpan[l + 1] - skel.lumpToSpan[l] > 1;
+  }
+  ASSERT_GT(numMultiSpanLumps, 0);
+
+  const int64_t order = solver->order();
+  // runs `op` on one right-hand side and on two copies of it, checks both give the same
+  auto check = [&](int64_t offset, const vector<double>& in, auto&& op, const char* what,
+                   int64_t span) {
+    const int64_t rows = order - offset;
+    // never empty, so that `data() - offset` is not applied to a null pointer
+    const int64_t size = std::max<int64_t>(rows, 1);
+    vector<double> one(size), two(2 * size);
+    std::copy(in.begin(), in.end(), one.begin());
+    std::copy(in.begin(), in.end(), two.begin());
+    std::copy(in.begin(), in.end(), two.begin() + rows);
+    op(one.data() - offset, rows, 1);
+    op(two.data() - offset, rows, 2);
+    for (int64_t i = 0; i < rows; i++) {
+      ASSERT_NEAR(one[i], two[i], 1e-10 * (1.0 + std::abs(two[i]))) << what << ", span " << span;
+    }
+  };
+  const double* f = factor.data();
+  const vector<int64_t>& elimRanges = solver->sparseEliminationRanges();
+  for (int64_t lump = 0; lump <= skel.numLumps(); lump++) {
+    // partial ops start or stop at a boundary of the sparse elimination ranges, or after them
+    if (lump < elimRanges.back() &&
+        std::find(elimRanges.begin(), elimRanges.end(), lump) == elimRanges.end()) {
+      continue;
+    }
+    const int64_t span = skel.lumpToSpan[lump];
+    const int64_t offset = solver->spanVectorOffset(span);
+    const vector<double> part = randomData<double>(order - offset, -1.0, 1.0, lump);
+    const vector<double> full = randomData<double>(order, -1.0, 1.0, lump + 1000);
+    check(
+        0, full, [&](double* v, int64_t st, int n) { solver->solveLUpTo(f, span, v, st, n); },
+        "solveLUpTo", span);
+    check(
+        0, full, [&](double* v, int64_t st, int n) { solver->solveLtUpTo(f, span, v, st, n); },
+        "solveLtUpTo", span);
+    {  // from `span`, empty when lump == numLumps
+      check(
+          offset, part,
+          [&](double* v, int64_t st, int n) { solver->solveLFrom(f, span, v, st, n); },
+          "solveLFrom", span);
+      check(
+          offset, part,
+          [&](double* v, int64_t st, int n) { solver->solveLtFrom(f, span, v, st, n); },
+          "solveLtFrom", span);
+      check(
+          offset, part,
+          [&](double* v, int64_t st, int n) {
+            // out += 0.5 * M * in, with `in` a copy of the initial `out`
+            vector<double> in(st * n + 1);
+            std::copy(v + offset, v + offset + st * n, in.begin());
+            solver->addMvFrom(f, span, in.data() - offset, st, v, st, n, 0.5);
+          },
+          "addMvFrom", span);
+    }
+  }
+  check(
+      0, randomData<double>(order, -1.0, 1.0, 7),
+      [&](double* v, int64_t st, int n) { solver->solve(f, v, st, n); }, "solve", 0);
 }
