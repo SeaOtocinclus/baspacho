@@ -290,6 +290,11 @@ sets, if any, in which case the factor can't be used). The record is kept in the
 of a parameter set aside is zero, so it can be read back at any time with `Solver::factorReport` and
 `Solver::sparseElimParams` (parameters eliminated or set aside). Nothing changes in `factor`, and when no
 parameter fails the checked factorization takes the same time.
+* **Many partial solves** (eg. blocks of the covariance of many parameters): `Solver::solveLFromMany` and
+`Solver::solveLtFromMany` solve each right-hand side from its own start parameter (as `solveLFrom` and
+`solveLtFrom` do for one start) in a single pass over the factor, in place of one pass per start. On the CPU
+backends the starts may also be parameters of the "sparse elimination" sets; the GPU backends run one pass
+per group of right-hand sides with the same start.
 * **Threads**: `Settings::numThreads` limits the threads used by the symbolic analysis in `createSolver`
 and by the CPU factorization (`BackendFast`); with 1 no thread pool is started.
 * **Same results for any number of threads**: on the CPU the results are reproducible from run to run, but

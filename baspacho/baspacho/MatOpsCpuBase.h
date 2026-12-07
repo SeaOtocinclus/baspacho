@@ -553,6 +553,22 @@ struct CpuBaseSolveCtx : SolveCtx<T> {
   // It grows on demand and is kept for later calls with the same context.
   virtual void reserve(int64_t numRows) override { tmpBufForRows(numRows); }
 
+  virtual bool restrictRHS(int numActive) override {
+    BASPACHO_CHECK_GE(numActive, 0);
+    BASPACHO_CHECK_LE(numActive, this->numRHS);
+    nRHS = numActive;
+    return true;
+  }
+
+  virtual bool zeroIfSetAside(const T* data, int64_t offM, int64_t n, T* C, int64_t offC,
+                              int64_t ldc) override {
+    if (!isSetAside(data + offM)) {
+      return false;
+    }
+    OuterStridedCMajMatM<T>(C + offC, n, nRHS, OuterStride(ldc)).setZero();
+    return true;
+  }
+
   T* tmpBufForRows(int64_t numRows) {
     if ((int64_t)tmpBuf.size() < numRows * nRHS) {
       tmpBuf.clear();

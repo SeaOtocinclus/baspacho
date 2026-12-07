@@ -221,6 +221,19 @@ struct SolveCtx : SolveCtxBase {
   // may also allocate it on demand, or up-front)
   virtual void reserve(int64_t /* numRows */) {}
 
+  // restricts the following operations to the first `numActive` right-hand sides (at most
+  // `numRHS`, which restores all of them); returns false if the backend does not support it
+  virtual bool restrictRHS(int /* numActive */) { return false; }
+
+  // For the backends with `restrictRHS`: if the diagonal block at `offset` is the one of a lump set
+  // aside by a checked factorization (see NumericCtxBase::setAsideFailedLumps), writes zero to its
+  // `n` rows of C, as `sparseElimSolveL`/`sparseElimSolveLt` do, and returns true. The Solver calls
+  // it before the per-lump ops, on the lumps of the sparse elimination ranges.
+  virtual bool zeroIfSetAside(const T* /*data*/, int64_t /*offset*/, int64_t /*n*/, T* /*C*/,
+                              int64_t /*offC*/, int64_t /*ldc*/) {
+    return false;
+  }
+
   virtual bool hasFragmentedOps() { return false; }
 
   virtual void fragmentedMV(const T* /*data*/, const T* /*x*/, int64_t /*spanBegin*/,
