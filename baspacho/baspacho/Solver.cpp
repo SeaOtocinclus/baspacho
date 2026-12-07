@@ -1146,7 +1146,7 @@ OpsPtr getBackend(const Settings& settings) {
   }
 
   if (backend == BackendFast) {
-    return fastOps(settings.numThreads);
+    return fastOps(settings.numThreads, settings.threadIndependentResults);
   } else if (backend == BackendCuda) {
 #ifdef BASPACHO_USE_CUBLAS
     return cudaOps();
@@ -1281,7 +1281,9 @@ SolverPtr createSolver(const Settings& settings, const std::vector<int64_t>& par
   // computation model of the backend, if not provided
   const ComputationModel* compModel = settings.computationModel;
   if (!compModel) {
-    compModel = &defaultComputationModel(backend, settings.numThreads);
+    // (the default model depends on the number of threads, and the lumps on the model)
+    compModel = &defaultComputationModel(
+        backend, settings.threadIndependentResults ? 1 : settings.numThreads);
   }
 
   // compute as ordinary elimination tree on br-corner

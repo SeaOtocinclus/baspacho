@@ -432,6 +432,20 @@ struct Settings {
   // fill), and `elimLastIds` still go last. Not allowed with AddFillNone and
   // AddFillForGivenElims, which do not reorder.
   std::vector<int64_t> bottomPermutation;
+  // With BackendFast, makes the results independent of `numThreads`: the same bits with 1 thread
+  // and with any other number. Off by default, as it has a cost:
+  // * with one thread, the operations with one right-hand side on a factor with one parameter
+  //   per lump (`addMvFrom`, `solveLFrom`/`solveLUpTo`, `solveLtFrom`/`solveLtUpTo`, for instance
+  //   in an iterative solver preconditioned by a partial factorization) run the code used with
+  //   threads instead of their serial versions, which sum in another order and are faster (up to
+  //   2-3x in the triangular solves);
+  // * when `computationModel` is not set, the model fitted with one thread is used for any
+  //   `numThreads`, so that the analysis gives the same lumps (the default model otherwise
+  //   changes above 4 threads); set `computationModel` to choose another one.
+  // All the other operations give the same results for any number of threads also without this
+  // setting, on the same lumps. The threads of the BLAS library are not controlled by BaSpaCho,
+  // and may change its results.
+  bool threadIndependentResults = false;
 };
 
 /**

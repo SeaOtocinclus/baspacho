@@ -42,9 +42,11 @@ static bool elimRangeUsesThreads(const CoalescedBlockMatrixSkel& skel, int64_t l
 }
 
 struct BlasSymbolicCtx : CpuBaseSymbolicCtx {
-  BlasSymbolicCtx(const CoalescedBlockMatrixSkel& skel, int numThreads)
+  BlasSymbolicCtx(const CoalescedBlockMatrixSkel& skel, int numThreads,
+                  bool threadIndependentResults)
       : CpuBaseSymbolicCtx(skel),
         useThreads(numThreads > 1),
+        threadIndependentResults(threadIndependentResults),
         threadPool(useThreads ? numThreads : 0) {}
 
   virtual NumericCtxBase* createNumericCtxForType(std::type_index tIdx, int64_t tempBufSize,
@@ -54,18 +56,21 @@ struct BlasSymbolicCtx : CpuBaseSymbolicCtx {
                                               int batchSize) override;
 
   bool useThreads;
+  // without threads, the fragmented ops run the code used with threads (see fastOps)
+  bool threadIndependentResults;
   mutable dispenso::ThreadPool threadPool;
 };
 
 // Blas ops aiming at high performance using BLAS/LAPACK
 struct BlasOps : Ops {
-  explicit BlasOps(int numThreads) : numThreads(numThreads) {}
+  BlasOps(int numThreads, bool threadIndependentResults)
+      : numThreads(numThreads), threadIndependentResults(threadIndependentResults) {}
   virtual SymbolicCtxPtr createSymbolicCtx(const CoalescedBlockMatrixSkel& skel,
                                            const std::vector<int64_t>& /* permutation */) override {
-    // todo: use settings
-    return SymbolicCtxPtr(new BlasSymbolicCtx(skel, numThreads));
+    return SymbolicCtxPtr(new BlasSymbolicCtx(skel, numThreads, threadIndependentResults));
   }
   int numThreads;
+  bool threadIndependentResults;
 };
 
 template <typename T>
@@ -466,6 +471,22 @@ struct BlasSolveCtx : CpuBaseSolveCtx<T> {
   BlasSolveCtx(const BlasSymbolicCtx& sym, int nRHS) : CpuBaseSolveCtx<T>(sym, nRHS), sym(sym) {}
   virtual ~BlasSolveCtx() override {}
 
+  // calls f(chunkBegin, chunkEnd) for chunks of `chunkSize` items of [begin, end), in parallel
+  // if threads are used. The results of the fragmented ops built on it do not depend on the
+  // number of threads; without threads they run it only if `sym.threadIndependentResults`,
+  // otherwise their serial versions, which are faster but sum in another order.
+  template <typename F>
+  void forEachChunk(int64_t begin, int64_t end, int64_t chunkSize, F&& f) const {
+    if (!sym.useThreads) {
+      for (int64_t chunkBegin = begin; chunkBegin < end; chunkBegin += chunkSize) {
+        f(chunkBegin, std::min(chunkBegin + chunkSize, end));
+      }
+      return;
+    }
+    dispenso::TaskSet taskSet(sym.threadPool);
+    dispenso::parallel_for(taskSet, dispenso::makeChunkedRange(begin, end, chunkSize), f);
+  }
+
   virtual void sparseElimSolveL(const SymElimCtx& elimData, const T* data, int64_t lumpsBegin,
                                 int64_t lumpsEnd, T* C, int64_t ldc) override {
     auto timer = sym.solveSparseLStat.instance();
@@ -718,47 +739,55 @@ struct BlasSolveCtx : CpuBaseSolveCtx<T> {
 
   virtual bool hasFragmentedOps() override { return true; }
 
-  virtual void fragmentedMV(const T* data, const T* x, int64_t spanBegin, int64_t spanEnd, T* y,
-                            T alpha) override {
+  // serial version of `fragmentedMV`: faster than the threaded one run on one thread, but it sums
+  // in another order. Kept in its own function, so that the code generated for it does not depend
+  // on the threaded version.
+  BASPACHO_NOINLINE void fragmentedMVSerial(const T* data, const T* x, int64_t spanBegin,
+                                            int64_t spanEnd, T* y, T alpha) {
     const CoalescedBlockMatrixSkel& skel = sym.skel;
 
-    if (!sym.useThreads) {
-      for (int64_t s = spanBegin; s < spanEnd; s++) {
-        int64_t sBegin = skel.spanStart[s];
-        int64_t sSize = skel.spanStart[s + 1] - sBegin;
-        Eigen::Map<Eigen::Vector<T, Eigen::Dynamic>> outVecS(y + sBegin, sSize);
-        Eigen::Map<const Eigen::Vector<T, Eigen::Dynamic>> inVecS(x + sBegin, sSize);
+    for (int64_t s = spanBegin; s < spanEnd; s++) {
+      int64_t sBegin = skel.spanStart[s];
+      int64_t sSize = skel.spanStart[s + 1] - sBegin;
+      Eigen::Map<Eigen::Vector<T, Eigen::Dynamic>> outVecS(y + sBegin, sSize);
+      Eigen::Map<const Eigen::Vector<T, Eigen::Dynamic>> inVecS(x + sBegin, sSize);
 
-        // diagonal
-        int64_t cPtr = skel.chainColPtr[s];
-        Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>> dBlock(
-            data + skel.chainData[cPtr], sSize, sSize);
-        outVecS.noalias() += dBlock.template triangularView<Eigen::Lower>() * inVecS * alpha;
-        outVecS.noalias() +=
-            dBlock.template triangularView<Eigen::StrictlyLower>().adjoint() * inVecS * alpha;
+      // diagonal
+      int64_t cPtr = skel.chainColPtr[s];
+      Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>> dBlock(
+          data + skel.chainData[cPtr], sSize, sSize);
+      outVecS.noalias() += dBlock.template triangularView<Eigen::Lower>() * inVecS * alpha;
+      outVecS.noalias() +=
+          dBlock.template triangularView<Eigen::StrictlyLower>().adjoint() * inVecS * alpha;
 
-        // blocks below diag
-        for (int64_t p = cPtr + 1, pEnd = skel.chainColPtr[s + 1]; p < pEnd; p++) {
-          int64_t r = skel.chainRowSpan[p];
-          int64_t rBegin = skel.spanStart[r];
-          int64_t rSize = skel.spanStart[r + 1] - rBegin;
-          int64_t offset = skel.chainData[p];
-          Eigen::Map<const Eigen::Vector<T, Eigen::Dynamic>> inVecR(x + rBegin, rSize);
-          Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor>> block(
-              data + offset, sSize, rSize);  // swapped
-          outVecS.noalias() += block * inVecR * alpha;
+      // blocks below diag
+      for (int64_t p = cPtr + 1, pEnd = skel.chainColPtr[s + 1]; p < pEnd; p++) {
+        int64_t r = skel.chainRowSpan[p];
+        int64_t rBegin = skel.spanStart[r];
+        int64_t rSize = skel.spanStart[r + 1] - rBegin;
+        int64_t offset = skel.chainData[p];
+        Eigen::Map<const Eigen::Vector<T, Eigen::Dynamic>> inVecR(x + rBegin, rSize);
+        Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor>> block(
+            data + offset, sSize, rSize);  // swapped
+        outVecS.noalias() += block * inVecR * alpha;
 
-          Eigen::Map<Eigen::Vector<T, Eigen::Dynamic>> outVecR(y + rBegin, rSize);
-          outVecR.noalias() += block.transpose() * inVecS * alpha;
-        }
+        Eigen::Map<Eigen::Vector<T, Eigen::Dynamic>> outVecR(y + rBegin, rSize);
+        outVecR.noalias() += block.transpose() * inVecS * alpha;
       }
+    }
+  }
+
+  virtual void fragmentedMV(const T* data, const T* x, int64_t spanBegin, int64_t spanEnd, T* y,
+                            T alpha) override {
+    if (!sym.useThreads && !sym.threadIndependentResults) {
+      fragmentedMVSerial(data, x, spanBegin, spanEnd, y, alpha);
       return;
     }
 
-    dispenso::TaskSet taskSet(sym.threadPool);
-    dispenso::parallel_for(
-        taskSet, dispenso::makeChunkedRange(spanBegin, spanEnd, 8L),
-        [&](int64_t rangeBegin, int64_t rangeEnd) {
+    const CoalescedBlockMatrixSkel& skel = sym.skel;
+
+    forEachChunk(
+        spanBegin, spanEnd, 8L, [&](int64_t rangeBegin, int64_t rangeEnd) {
           BASPACHO_CHECK_LE(rangeEnd, rangeBegin + 8);
           int64_t dataStart = skel.spanStart[rangeBegin];
           int64_t dataSize = skel.spanStart[rangeEnd] - dataStart;
@@ -875,36 +904,43 @@ struct BlasSolveCtx : CpuBaseSolveCtx<T> {
         });
   }
 
-  virtual void fragmentedSolveL(const T* data, int64_t spanBegin, int64_t spanEnd, T* y) override {
+  // serial version of `fragmentedSolveL` (see `fragmentedMVSerial`)
+  BASPACHO_NOINLINE void fragmentedSolveLSerial(const T* data, int64_t spanBegin, int64_t spanEnd,
+                                                T* y) {
     const CoalescedBlockMatrixSkel& skel = sym.skel;
 
-    if (!sym.useThreads) {
-      for (int64_t s = spanBegin; s < spanEnd; s++) {
-        int64_t sBegin = skel.spanStart[s];
-        int64_t sSize = skel.spanStart[s + 1] - sBegin;
-        int64_t cPtr = skel.chainColPtr[s];
-        Eigen::Map<Eigen::Vector<T, Eigen::Dynamic>> dVec(y + sBegin, sSize);
+    for (int64_t s = spanBegin; s < spanEnd; s++) {
+      int64_t sBegin = skel.spanStart[s];
+      int64_t sSize = skel.spanStart[s + 1] - sBegin;
+      int64_t cPtr = skel.chainColPtr[s];
+      Eigen::Map<Eigen::Vector<T, Eigen::Dynamic>> dVec(y + sBegin, sSize);
 
-        // diagonal
-        Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>> dBlock(
-            data + skel.chainData[cPtr], sSize, sSize);
-        dBlock.template triangularView<Eigen::Lower>().solveInPlace(dVec);
+      // diagonal
+      Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>> dBlock(
+          data + skel.chainData[cPtr], sSize, sSize);
+      dBlock.template triangularView<Eigen::Lower>().solveInPlace(dVec);
 
-        // blocks below diag
-        for (int64_t p = cPtr + 1, pEnd = skel.chainColPtr[s + 1]; p < pEnd; p++) {
-          int64_t r = skel.chainRowSpan[p];
-          int64_t rBegin = skel.spanStart[r];
-          int64_t rSize = skel.spanStart[r + 1] - rBegin;
-          int64_t offset = skel.chainData[p];
-          Eigen::Map<Eigen::Vector<T, Eigen::Dynamic>> outVec(y + rBegin, rSize);
-          Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>> block(
-              data + offset, rSize, sSize);  // swapped
-          outVec.noalias() -= block * dVec;
-        }
+      // blocks below diag
+      for (int64_t p = cPtr + 1, pEnd = skel.chainColPtr[s + 1]; p < pEnd; p++) {
+        int64_t r = skel.chainRowSpan[p];
+        int64_t rBegin = skel.spanStart[r];
+        int64_t rSize = skel.spanStart[r + 1] - rBegin;
+        int64_t offset = skel.chainData[p];
+        Eigen::Map<Eigen::Vector<T, Eigen::Dynamic>> outVec(y + rBegin, rSize);
+        Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>> block(
+            data + offset, rSize, sSize);  // swapped
+        outVec.noalias() -= block * dVec;
       }
+    }
+  }
 
+  virtual void fragmentedSolveL(const T* data, int64_t spanBegin, int64_t spanEnd, T* y) override {
+    if (!sym.useThreads && !sym.threadIndependentResults) {
+      fragmentedSolveLSerial(data, spanBegin, spanEnd, y);
       return;
     }
+
+    const CoalescedBlockMatrixSkel& skel = sym.skel;
 
     // iterate [i, i+k] up to spanEnd, then [spanEnd, numSpans]
     static constexpr int kSpan = 128;
@@ -919,10 +955,8 @@ struct BlasSolveCtx : CpuBaseSolveCtx<T> {
       }
 
       if (subBegin > spanBegin && subBegin < subEnd) {
-        dispenso::TaskSet taskSet(sym.threadPool);
-        dispenso::parallel_for(
-            taskSet, dispenso::makeChunkedRange(subBegin, subEnd, 4L),
-            [&](int64_t rangeBegin, int64_t rangeEnd) {
+        forEachChunk(
+            subBegin, subEnd, 4L, [&](int64_t rangeBegin, int64_t rangeEnd) {
               BASPACHO_CHECK_LE(rangeEnd, rangeBegin + 4);
               int64_t dataStart = skel.spanStart[rangeBegin];
               int64_t dataSize = skel.spanStart[rangeEnd] - dataStart;
@@ -1026,44 +1060,50 @@ struct BlasSolveCtx : CpuBaseSolveCtx<T> {
     }
   }
 
-  virtual void fragmentedSolveLt(const T* data, int64_t spanBegin, int64_t spanEnd, T* y) override {
+  // serial version of `fragmentedSolveLt` (see `fragmentedMVSerial`)
+  BASPACHO_NOINLINE void fragmentedSolveLtSerial(const T* data, int64_t spanBegin, int64_t spanEnd,
+                                                 T* y) {
     const CoalescedBlockMatrixSkel& skel = sym.skel;
 
-    if (!sym.useThreads) {
-      for (int64_t s = spanEnd - 1; s >= spanBegin; s--) {
-        int64_t sBegin = skel.spanStart[s];
-        int64_t sSize = skel.spanStart[s + 1] - sBegin;
-        int64_t cPtr = skel.chainColPtr[s];
-        Eigen::Map<Eigen::Vector<T, Eigen::Dynamic>> dVec(y + sBegin, sSize);
+    for (int64_t s = spanEnd - 1; s >= spanBegin; s--) {
+      int64_t sBegin = skel.spanStart[s];
+      int64_t sSize = skel.spanStart[s + 1] - sBegin;
+      int64_t cPtr = skel.chainColPtr[s];
+      Eigen::Map<Eigen::Vector<T, Eigen::Dynamic>> dVec(y + sBegin, sSize);
 
-        // blocks below diag
-        for (int64_t p = cPtr + 1, pEnd = skel.chainColPtr[s + 1]; p < pEnd; p++) {
-          int64_t r = skel.chainRowSpan[p];
-          int64_t rBegin = skel.spanStart[r];
-          int64_t rSize = skel.spanStart[r + 1] - rBegin;
-          int64_t offset = skel.chainData[p];
-          Eigen::Map<const Eigen::Vector<T, Eigen::Dynamic>> inVec(y + rBegin, rSize);
-          Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor>> block(
-              data + offset, sSize, rSize);  // swapped
-          dVec.noalias() -= block * inVec;
-        }
-
-        // diagonal
-        Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor>> dBlock(
-            data + skel.chainData[cPtr], sSize, sSize);
-        dBlock.template triangularView<Eigen::Upper>().solveInPlace(dVec);
+      // blocks below diag
+      for (int64_t p = cPtr + 1, pEnd = skel.chainColPtr[s + 1]; p < pEnd; p++) {
+        int64_t r = skel.chainRowSpan[p];
+        int64_t rBegin = skel.spanStart[r];
+        int64_t rSize = skel.spanStart[r + 1] - rBegin;
+        int64_t offset = skel.chainData[p];
+        Eigen::Map<const Eigen::Vector<T, Eigen::Dynamic>> inVec(y + rBegin, rSize);
+        Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor>> block(
+            data + offset, sSize, rSize);  // swapped
+        dVec.noalias() -= block * inVec;
       }
+
+      // diagonal
+      Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor>> dBlock(
+          data + skel.chainData[cPtr], sSize, sSize);
+      dBlock.template triangularView<Eigen::Upper>().solveInPlace(dVec);
+    }
+  }
+
+  virtual void fragmentedSolveLt(const T* data, int64_t spanBegin, int64_t spanEnd, T* y) override {
+    if (!sym.useThreads && !sym.threadIndependentResults) {
+      fragmentedSolveLtSerial(data, spanBegin, spanEnd, y);
       return;
     }
+
+    const CoalescedBlockMatrixSkel& skel = sym.skel;
 
     for (int64_t subEnd = spanEnd; subEnd > spanBegin; subEnd -= 64) {
       int64_t subBegin = std::max(subEnd - 64, spanBegin);
 
       if (subEnd < skel.numSpans()) {
-        dispenso::TaskSet taskSet(sym.threadPool);
-        dispenso::parallel_for(
-            taskSet, dispenso::makeChunkedRange(subBegin, subEnd, 2L),
-            [&](int64_t thBegin, int64_t thEnd) {
+        forEachChunk(
+            subBegin, subEnd, 2L, [&](int64_t thBegin, int64_t thEnd) {
               BASPACHO_CHECK_LE(thEnd, thBegin + 2);
 
               for (int64_t s = thEnd - 1; s >= thBegin; s--) {
@@ -1236,6 +1276,8 @@ SolveCtxBase* BlasSymbolicCtx::createSolveCtxForType(std::type_index tIdx, int n
   }
 }
 
-OpsPtr fastOps(int numThreads) { return OpsPtr(new BlasOps(numThreads)); }
+OpsPtr fastOps(int numThreads, bool threadIndependentResults) {
+  return OpsPtr(new BlasOps(numThreads, threadIndependentResults));
+}
 
 }  // end namespace BaSpaCho

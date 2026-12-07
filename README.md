@@ -292,6 +292,14 @@ of a parameter set aside is zero, so it can be read back at any time with `Solve
 parameter fails the checked factorization takes the same time.
 * **Threads**: `Settings::numThreads` limits the threads used by the symbolic analysis in `createSolver`
 and by the CPU factorization (`BackendFast`); with 1 no thread pool is started.
+* **Same results for any number of threads**: on the CPU the results are reproducible from run to run, but
+they depend on `numThreads` in two ways: the default computation model, and so the supernodes, change above 4
+threads, and with one thread the partial operations with one right-hand side on a factor with one parameter
+per lump (`addMvFrom`, `solveLFrom`, `solveLtFrom`..., as in an iterative solver preconditioned by a partial
+factorization) run faster serial versions which sum in another order. `Settings::threadIndependentResults`
+(off by default) removes both, giving the same bits for any number of threads, at the cost of those
+single-thread operations (up to 2-3x slower in the triangular solves) and of a model not fitted to many
+threads (set `Settings::computationModel` to choose it).
 * **GPU determinism**: assuming BLAS is deterministic, BaSpaCho will be 100% deterministic on the CPU, but
 not on CUDA or Metal if there is any "sparse elimination" set of parameters, because both factor and solve
 operations use atomic addition for parallelism on the GPU. Also, a CUDA architecture >=6 is needed for atomicAdd

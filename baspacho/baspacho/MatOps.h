@@ -271,7 +271,11 @@ SolveCtxPtr<T> SymbolicCtx::createSolveCtx(int nRHS, const T* data) {
 
 OpsPtr simpleOps();
 
-OpsPtr fastOps(int numThreads = 16);
+// `threadIndependentResults`: without threads (numThreads <= 1), the fragmented ops (one
+// right-hand side, one span per lump) run the code used with threads, so that their results do
+// not depend on the number of threads, instead of their faster serial versions. See
+// Settings::threadIndependentResults in Solver.h
+OpsPtr fastOps(int numThreads = 16, bool threadIndependentResults = false);
 
 #ifdef BASPACHO_USE_CUBLAS
 OpsPtr cudaOps();
