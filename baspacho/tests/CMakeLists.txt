@@ -16,6 +16,7 @@ add_baspacho_test(PartialFactorSolveTest PartialFactorSolveTest.cpp)
 # "Metal", the Metal CI job selects the device tests with -R Metal)
 add_baspacho_test(SolveLevelsTest SolveLevelsTest.cpp)
 add_baspacho_test(SolveContextTest SolveContextTest.cpp)
+add_baspacho_test(PartialSolveManyTest PartialSolveManyTest.cpp)
 
 if(BASPACHO_USE_CUBLAS)
 add_baspacho_test(CudaFactorTest CudaFactorTest.cpp)

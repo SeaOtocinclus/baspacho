@@ -118,6 +118,23 @@ class Solver {
   void solveLtFrom(SolveCtx<T>& slvCtx, const T* data, int64_t spanIndex, T* vecData,
                    int64_t stride, int nRHS) const;
 
+  /**
+   * Batched partial solves: column `j` of the `nRHS` columns of `vecData` (column-major, leading
+   * dimension `stride`) is solved as by `solveLFrom(startSpans[j])` (resp. `solveLtFrom`) for that
+   * column alone, in one pass over the factor for all columns. Start spans must be at the start of
+   * a lump (they may be in a sparse elimination range) and non-decreasing. Rows of column `j`
+   * before `spanVectorOffset(startSpans[j])` are neither read nor written. Solving L, then Lt, from
+   * the span of an identity column gives the rows of the matching column of the inverse from that
+   * span. The context must have been created with `nRHS` right-hand sides.
+   */
+  template <typename T>
+  void solveLFromMany(SolveCtx<T>& slvCtx, const T* matData, const int64_t* startSpans, T* vecData,
+                      int64_t stride, int nRHS) const;
+
+  template <typename T>
+  void solveLtFromMany(SolveCtx<T>& slvCtx, const T* matData, const int64_t* startSpans, T* vecData,
+                       int64_t stride, int nRHS) const;
+
   template <typename T>
   void addMvFrom(SolveCtx<T>& slvCtx, const T* matData, int64_t spanIndex, const T* inVecData,
                  int64_t inStride, T* outVecData, int64_t outStride, int nRHS,
@@ -205,6 +222,9 @@ class Solver {
   template <typename T>
   void internalFactorRange(T* data, int64_t startSpanIndex, int64_t endSpanIndex,
                            bool verbose = false) const;
+
+  // checks batched start spans, and returns the per-column start lumps
+  std::vector<int64_t> startLumpsOfMany(const int64_t* startSpans, int nRHS) const;
 
   // largest number of rows below the diagonal block of the lumps in [lumpBegin, lumpEnd)
   int64_t maxRowsBelowDiag(int64_t lumpBegin, int64_t lumpEnd) const;
