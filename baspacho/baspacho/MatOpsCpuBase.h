@@ -477,9 +477,26 @@ struct CpuBaseNumericCtx : NumericCtx<T> {
 
 template <typename T>
 struct CpuBaseSolveCtx : SolveCtx<T> {
-  CpuBaseSolveCtx(const CpuBaseSymbolicCtx& sym, int nRHS)
-      : sym(sym), nRHS(nRHS), tmpBuf(sym.skel.order() * nRHS) {}
+  CpuBaseSolveCtx(const CpuBaseSymbolicCtx& sym, int nRHS) : sym(sym), nRHS(nRHS) {}
   virtual ~CpuBaseSolveCtx() override {}
+
+  // the temporary buffer holds a block of rows below a diagonal block, for all right-hand sides.
+  // It grows on demand and is kept for later calls with the same context.
+  virtual void reserve(int64_t numRows) override { tmpBufForRows(numRows); }
+
+  T* tmpBufForRows(int64_t numRows) {
+    if ((int64_t)tmpBuf.size() < numRows * nRHS) {
+      tmpBuf.clear();
+      tmpBuf.resize(numRows * nRHS);
+    }
+    return tmpBuf.data();
+  }
+
+  // number of rows of the chains [chainColPtr, chainColPtr + numColItems)
+  int64_t chainRows(int64_t chainColPtr, int64_t numColItems) const {
+    return sym.skel.chainRowsTillEnd[chainColPtr + numColItems - 1] -
+           sym.skel.chainRowsTillEnd[chainColPtr - 1];
+  }
 
   virtual void symm(const T* data, int64_t offM, int64_t n, const T* C, int64_t offC, int64_t ldc,
                     T* D, int64_t ldd, T alpha) override {
@@ -504,7 +521,7 @@ struct CpuBaseSolveCtx : SolveCtx<T> {
     auto timer = sym.solveGemvStat.instance();
     Eigen::Map<const MatRMaj<T>> matM(data + offM, nRows, nCols);
     OuterStridedCMajMatK<T> matA(A + offA, nCols, nRHS, OuterStride(lda));
-    Eigen::Map<MatRMaj<T>> matC(tmpBuf.data(), nRows, nRHS);
+    Eigen::Map<MatRMaj<T>> matC(tmpBufForRows(nRows), nRows, nRHS);
     matC.noalias() = alpha * (matM * matA);
   }
 

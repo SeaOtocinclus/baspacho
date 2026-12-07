@@ -15,6 +15,7 @@ add_baspacho_test(PartialFactorSolveTest PartialFactorSolveTest.cpp)
 # level scheduling of the Metal solves (plain C++, tested everywhere; the name must not match
 # "Metal", the Metal CI job selects the device tests with -R Metal)
 add_baspacho_test(SolveLevelsTest SolveLevelsTest.cpp)
+add_baspacho_test(SolveContextTest SolveContextTest.cpp)
 
 if(BASPACHO_USE_CUBLAS)
 add_baspacho_test(CudaFactorTest CudaFactorTest.cpp)

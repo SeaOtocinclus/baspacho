@@ -75,6 +75,32 @@ Solver::Solver(CoalescedBlockMatrixSkel&& factorSkel_, std::vector<int64_t>&& sp
 
   initElimination();
   timer.mark("initElim");
+
+  int64_t numLumps = factorSkel.numLumps();
+  rowsBelowDiag.resize(numLumps);
+  maxRowsBelowDiagUpTo.assign(numLumps + 1, 0);
+  maxRowsBelowDiagFrom.assign(numLumps + 1, 0);
+  for (int64_t l = 0; l < numLumps; l++) {
+    int64_t lumpSize = factorSkel.lumpStart[l + 1] - factorSkel.lumpStart[l];
+    rowsBelowDiag[l] = factorSkel.chainRowsTillEnd[factorSkel.chainColPtr[l + 1] - 1] - lumpSize;
+    maxRowsBelowDiagUpTo[l + 1] = max(maxRowsBelowDiagUpTo[l], rowsBelowDiag[l]);
+  }
+  for (int64_t l = numLumps - 1; l >= 0; l--) {
+    maxRowsBelowDiagFrom[l] = max(maxRowsBelowDiagFrom[l + 1], rowsBelowDiag[l]);
+  }
+}
+
+int64_t Solver::maxRowsBelowDiag(int64_t lumpBegin, int64_t lumpEnd) const {
+  if (lumpBegin == 0) {
+    return maxRowsBelowDiagUpTo[lumpEnd];
+  } else if (lumpEnd == factorSkel.numLumps()) {
+    return maxRowsBelowDiagFrom[lumpBegin];
+  }
+  int64_t retv = 0;
+  for (int64_t l = lumpBegin; l < lumpEnd; l++) {
+    retv = max(retv, rowsBelowDiag[l]);
+  }
+  return retv;
 }
 
 // a batched op (T = vector<S*>) with no matrix in the batch is a no-op: the GPU backends would
@@ -274,10 +300,7 @@ void Solver::solve(const T* matData, T* vecData, int64_t stride, int nRHS) const
   if (isEmptyBatch(matData)) {
     return;  // batch of size 0, nothing to do
   }
-  SolveCtxPtr<T> slvCtx = symCtx->createSolveCtx<T>(nRHS, matData);
-  internalSolveLRange(*slvCtx, matData, 0, factorSkel.numSpans(), vecData, stride, nRHS);
-  internalSolveLtRange(*slvCtx, matData, 0, factorSkel.numSpans(), vecData, stride, nRHS);
-  slvCtx->finish();
+  solve(*createSolveCtx<T>(nRHS, matData), matData, vecData, stride, nRHS);
 }
 
 template <typename T>
@@ -302,9 +325,7 @@ void Solver::solveLUpTo(const T* matData, int64_t spanIndex, T* vecData, int64_t
   if (isEmptyBatch(matData)) {
     return;  // batch of size 0, nothing to do
   }
-  SolveCtxPtr<T> slvCtx = symCtx->createSolveCtx<T>(nRHS, matData);
-  internalSolveLRange(*slvCtx, matData, 0, spanIndex, vecData, stride, nRHS);
-  slvCtx->finish();
+  solveLUpTo(*createSolveCtx<T>(nRHS, matData), matData, spanIndex, vecData, stride, nRHS);
 }
 
 template <typename T>
@@ -313,9 +334,7 @@ void Solver::solveLtUpTo(const T* matData, int64_t spanIndex, T* vecData, int64_
   if (isEmptyBatch(matData)) {
     return;  // batch of size 0, nothing to do
   }
-  SolveCtxPtr<T> slvCtx = symCtx->createSolveCtx<T>(nRHS, matData);
-  internalSolveLtRange(*slvCtx, matData, 0, spanIndex, vecData, stride, nRHS);
-  slvCtx->finish();
+  solveLtUpTo(*createSolveCtx<T>(nRHS, matData), matData, spanIndex, vecData, stride, nRHS);
 }
 
 template <typename T>
@@ -324,9 +343,7 @@ void Solver::solveLFrom(const T* matData, int64_t spanIndex, T* vecData, int64_t
   if (isEmptyBatch(matData)) {
     return;  // batch of size 0, nothing to do
   }
-  SolveCtxPtr<T> slvCtx = symCtx->createSolveCtx<T>(nRHS, matData);
-  internalSolveLRange(*slvCtx, matData, spanIndex, factorSkel.numSpans(), vecData, stride, nRHS);
-  slvCtx->finish();
+  solveLFrom(*createSolveCtx<T>(nRHS, matData), matData, spanIndex, vecData, stride, nRHS);
 }
 
 template <typename T>
@@ -335,9 +352,85 @@ void Solver::solveLtFrom(const T* matData, int64_t spanIndex, T* vecData, int64_
   if (isEmptyBatch(matData)) {
     return;  // batch of size 0, nothing to do
   }
-  SolveCtxPtr<T> slvCtx = symCtx->createSolveCtx<T>(nRHS, matData);
-  internalSolveLtRange(*slvCtx, matData, spanIndex, factorSkel.numSpans(), vecData, stride, nRHS);
-  slvCtx->finish();
+  solveLtFrom(*createSolveCtx<T>(nRHS, matData), matData, spanIndex, vecData, stride, nRHS);
+}
+
+template <typename T>
+void Solver::addMvFrom(const T* matData, int64_t spanIndex, const T* inVecData, int64_t inStride,
+                       T* outVecData, int64_t outStride, int nRHS, BaseType<T> alpha) const {
+  if (isEmptyBatch(matData)) {
+    return;  // batch of size 0, nothing to do
+  }
+  addMvFrom(*createSolveCtx<T>(nRHS, matData), matData, spanIndex, inVecData, inStride, outVecData,
+            outStride, nRHS, alpha);
+}
+
+template <typename T>
+void Solver::solve(SolveCtx<T>& slvCtx, const T* matData, T* vecData, int64_t stride,
+                   int nRHS) const {
+  BASPACHO_CHECK_EQ(slvCtx.numRHS, nRHS);
+  if (isEmptyBatch(matData)) {
+    return;  // batch of size 0, nothing to do
+  }
+  internalSolveLRange(slvCtx, matData, 0, factorSkel.numSpans(), vecData, stride, nRHS);
+  internalSolveLtRange(slvCtx, matData, 0, factorSkel.numSpans(), vecData, stride, nRHS);
+  slvCtx.finish();
+}
+
+template <typename T>
+void Solver::solveL(SolveCtx<T>& slvCtx, const T* matData, T* vecData, int64_t stride,
+                    int nRHS) const {
+  solveLUpTo(slvCtx, matData, factorSkel.numSpans(), vecData, stride, nRHS);
+}
+
+template <typename T>
+void Solver::solveLt(SolveCtx<T>& slvCtx, const T* matData, T* vecData, int64_t stride,
+                     int nRHS) const {
+  solveLtUpTo(slvCtx, matData, factorSkel.numSpans(), vecData, stride, nRHS);
+}
+
+template <typename T>
+void Solver::solveLUpTo(SolveCtx<T>& slvCtx, const T* matData, int64_t spanIndex, T* vecData,
+                        int64_t stride, int nRHS) const {
+  BASPACHO_CHECK_EQ(slvCtx.numRHS, nRHS);
+  if (isEmptyBatch(matData)) {
+    return;  // batch of size 0, nothing to do
+  }
+  internalSolveLRange(slvCtx, matData, 0, spanIndex, vecData, stride, nRHS);
+  slvCtx.finish();
+}
+
+template <typename T>
+void Solver::solveLtUpTo(SolveCtx<T>& slvCtx, const T* matData, int64_t spanIndex, T* vecData,
+                         int64_t stride, int nRHS) const {
+  BASPACHO_CHECK_EQ(slvCtx.numRHS, nRHS);
+  if (isEmptyBatch(matData)) {
+    return;  // batch of size 0, nothing to do
+  }
+  internalSolveLtRange(slvCtx, matData, 0, spanIndex, vecData, stride, nRHS);
+  slvCtx.finish();
+}
+
+template <typename T>
+void Solver::solveLFrom(SolveCtx<T>& slvCtx, const T* matData, int64_t spanIndex, T* vecData,
+                        int64_t stride, int nRHS) const {
+  BASPACHO_CHECK_EQ(slvCtx.numRHS, nRHS);
+  if (isEmptyBatch(matData)) {
+    return;  // batch of size 0, nothing to do
+  }
+  internalSolveLRange(slvCtx, matData, spanIndex, factorSkel.numSpans(), vecData, stride, nRHS);
+  slvCtx.finish();
+}
+
+template <typename T>
+void Solver::solveLtFrom(SolveCtx<T>& slvCtx, const T* matData, int64_t spanIndex, T* vecData,
+                         int64_t stride, int nRHS) const {
+  BASPACHO_CHECK_EQ(slvCtx.numRHS, nRHS);
+  if (isEmptyBatch(matData)) {
+    return;  // batch of size 0, nothing to do
+  }
+  internalSolveLtRange(slvCtx, matData, spanIndex, factorSkel.numSpans(), vecData, stride, nRHS);
+  slvCtx.finish();
 }
 
 static constexpr bool SparseElimSolve = true;
@@ -377,6 +470,7 @@ void Solver::internalSolveLRange(SolveCtx<T>& slvCtx, const T* matData, int64_t 
     BASPACHO_CHECK_EQ(factorSkel.lumpToSpan[denseOpsFromLump], denseOpsFromLump);
     slvCtx.fragmentedSolveL(matData, denseOpsFromLump, upToLump, vecData);
   } else if (!slvCtx.solveLRange(matData, denseOpsFromLump, upToLump, vecData, stride)) {
+    slvCtx.reserve(maxRowsBelowDiag(denseOpsFromLump, upToLump));
     for (int64_t l = denseOpsFromLump; l < upToLump; l++) {
       int64_t lumpStart = factorSkel.lumpStart[l];
       int64_t lumpSize = factorSkel.lumpStart[l + 1] - lumpStart;
@@ -433,6 +527,7 @@ void Solver::internalSolveLtRange(SolveCtx<T>& slvCtx, const T* matData, int64_t
       numSpans == upToLump - denseOpsFromLump && slvCtx.hasFragmentedOps() && nRHS == 1) {
     slvCtx.fragmentedSolveLt(matData, denseOpsFromLump, upToLump, vecData);
   } else if (!slvCtx.solveLtRange(matData, denseOpsFromLump, upToLump, vecData, stride)) {
+    slvCtx.reserve(maxRowsBelowDiag(denseOpsFromLump, upToLump));
     for (int64_t l = upToLump - 1; l >= denseOpsFromLump; l--) {
       int64_t lumpStart = factorSkel.lumpStart[l];
       int64_t lumpSize = factorSkel.lumpStart[l + 1] - lumpStart;
@@ -476,13 +571,13 @@ void Solver::internalSolveLtRange(SolveCtx<T>& slvCtx, const T* matData, int64_t
 }
 
 template <typename T>
-void Solver::addMvFrom(const T* matData, int64_t spanIndex, const T* inVecData, int64_t inStride,
-                       T* outVecData, int64_t outStride, int nRHS, BaseType<T> alpha) const {
+void Solver::addMvFrom(SolveCtx<T>& slvCtx, const T* matData, int64_t spanIndex, const T* inVecData,
+                       int64_t inStride, T* outVecData, int64_t outStride, int nRHS,
+                       BaseType<T> alpha) const {
+  BASPACHO_CHECK_EQ(slvCtx.numRHS, nRHS);
   if (isEmptyBatch(matData)) {
     return;  // batch of size 0, nothing to do
   }
-  SolveCtxPtr<T> slvCtx = symCtx->createSolveCtx<T>(nRHS, matData);
-
   BASPACHO_CHECK_GE(spanIndex, 0);
   BASPACHO_CHECK_LT(spanIndex, (int64_t)factorSkel.spanOffsetInLump.size());
   BASPACHO_CHECK_EQ(factorSkel.spanOffsetInLump[spanIndex], 0);
@@ -495,20 +590,21 @@ void Solver::addMvFrom(const T* matData, int64_t spanIndex, const T* inVecData, 
   // one span (lumps before `denseOpsFromLump` may hold several, eg. after merging)
   int64_t numSpans = factorSkel.lumpToSpan[upToLump] - factorSkel.lumpToSpan[denseOpsFromLump];
   if (factorSkel.lumpToSpan[denseOpsFromLump] == denseOpsFromLump &&
-      numSpans == upToLump - denseOpsFromLump && slvCtx->hasFragmentedOps() && nRHS == 1) {
-    slvCtx->fragmentedMV(matData, inVecData, denseOpsFromLump, upToLump, outVecData, alpha);
-    slvCtx->finish();
+      numSpans == upToLump - denseOpsFromLump && slvCtx.hasFragmentedOps() && nRHS == 1) {
+    slvCtx.fragmentedMV(matData, inVecData, denseOpsFromLump, upToLump, outVecData, alpha);
+    slvCtx.finish();
     return;
   }
 
+  slvCtx.reserve(maxRowsBelowDiag(denseOpsFromLump, upToLump));
   for (int64_t l = denseOpsFromLump; l < upToLump; l++) {
     int64_t lumpStart = factorSkel.lumpStart[l];
     int64_t lumpSize = factorSkel.lumpStart[l + 1] - lumpStart;
     int64_t chainColBegin = factorSkel.chainColPtr[l];
 
     int64_t diagBlockOffset = factorSkel.chainData[chainColBegin];
-    slvCtx->symm(matData, diagBlockOffset, lumpSize, inVecData, lumpStart, inStride, outVecData,
-                 outStride, alpha);
+    slvCtx.symm(matData, diagBlockOffset, lumpSize, inVecData, lumpStart, inStride, outVecData,
+                outStride, alpha);
 
     int64_t boardColBegin = factorSkel.boardColPtr[l];
     int64_t boardColEnd = factorSkel.boardColPtr[l + 1];
@@ -523,16 +619,16 @@ void Solver::addMvFrom(const T* matData, int64_t spanIndex, const T* inVecData, 
     }
 
     int64_t chainColPtr = chainColBegin + belowDiagChainColOrd;
-    slvCtx->gemv(matData, belowDiagOffset, numRowsBelowDiag, lumpSize, inVecData, lumpStart,
-                 inStride, alpha);
-    slvCtx->assembleVec(chainColPtr, numColChains - belowDiagChainColOrd, outVecData, outStride);
+    slvCtx.gemv(matData, belowDiagOffset, numRowsBelowDiag, lumpSize, inVecData, lumpStart,
+                inStride, alpha);
+    slvCtx.assembleVec(chainColPtr, numColChains - belowDiagChainColOrd, outVecData, outStride);
 
-    slvCtx->assembleVecT(inVecData, inStride, chainColPtr, numColChains - belowDiagChainColOrd);
-    slvCtx->gemvT(matData, belowDiagOffset, numRowsBelowDiag, lumpSize, outVecData, lumpStart,
-                  outStride, alpha);
+    slvCtx.assembleVecT(inVecData, inStride, chainColPtr, numColChains - belowDiagChainColOrd);
+    slvCtx.gemvT(matData, belowDiagOffset, numRowsBelowDiag, lumpSize, outVecData, lumpStart,
+                 outStride, alpha);
   }
 
-  slvCtx->finish();
+  slvCtx.finish();
 }
 
 template <typename T>
@@ -626,6 +722,89 @@ template void Solver::solveLtFrom<double>(const double* matData, int64_t spanInd
                                           int64_t stride, int nRHS) const;
 template void Solver::solveLtFrom<float>(const float* matData, int64_t spanIndex, float* vecData,
                                          int64_t stride, int nRHS) const;
+
+template void Solver::solve<double>(SolveCtx<double>& slvCtx, const double* matData,
+                                    double* vecData, int64_t stride, int nRHS) const;
+template void Solver::solve<float>(SolveCtx<float>& slvCtx, const float* matData, float* vecData,
+                                   int64_t stride, int nRHS) const;
+template void Solver::solve<vector<double*>>(SolveCtx<vector<double*>>& slvCtx,
+                                             const vector<double*>* matData,
+                                             vector<double*>* vecData, int64_t stride,
+                                             int nRHS) const;
+template void Solver::solve<vector<float*>>(SolveCtx<vector<float*>>& slvCtx,
+                                            const vector<float*>* matData, vector<float*>* vecData,
+                                            int64_t stride, int nRHS) const;
+template void Solver::solveL<double>(SolveCtx<double>& slvCtx, const double* matData,
+                                     double* vecData, int64_t stride, int nRHS) const;
+template void Solver::solveL<float>(SolveCtx<float>& slvCtx, const float* matData, float* vecData,
+                                    int64_t stride, int nRHS) const;
+template void Solver::solveL<vector<double*>>(SolveCtx<vector<double*>>& slvCtx,
+                                              const vector<double*>* matData,
+                                              vector<double*>* vecData, int64_t stride,
+                                              int nRHS) const;
+template void Solver::solveL<vector<float*>>(SolveCtx<vector<float*>>& slvCtx,
+                                             const vector<float*>* matData, vector<float*>* vecData,
+                                             int64_t stride, int nRHS) const;
+template void Solver::solveLt<double>(SolveCtx<double>& slvCtx, const double* matData,
+                                      double* vecData, int64_t stride, int nRHS) const;
+template void Solver::solveLt<float>(SolveCtx<float>& slvCtx, const float* matData, float* vecData,
+                                     int64_t stride, int nRHS) const;
+template void Solver::solveLt<vector<double*>>(SolveCtx<vector<double*>>& slvCtx,
+                                               const vector<double*>* matData,
+                                               vector<double*>* vecData, int64_t stride,
+                                               int nRHS) const;
+template void Solver::solveLt<vector<float*>>(SolveCtx<vector<float*>>& slvCtx,
+                                              const vector<float*>* matData,
+                                              vector<float*>* vecData, int64_t stride,
+                                              int nRHS) const;
+template void Solver::solveLUpTo<double>(SolveCtx<double>& slvCtx, const double* matData,
+                                         int64_t spanIndex, double* vecData, int64_t stride,
+                                         int nRHS) const;
+template void Solver::solveLUpTo<float>(SolveCtx<float>& slvCtx, const float* matData,
+                                        int64_t spanIndex, float* vecData, int64_t stride,
+                                        int nRHS) const;
+template void Solver::solveLUpTo<vector<double*>>(SolveCtx<vector<double*>>& slvCtx,
+                                                  const vector<double*>* matData, int64_t spanIndex,
+                                                  vector<double*>* vecData, int64_t stride,
+                                                  int nRHS) const;
+template void Solver::solveLUpTo<vector<float*>>(SolveCtx<vector<float*>>& slvCtx,
+                                                 const vector<float*>* matData, int64_t spanIndex,
+                                                 vector<float*>* vecData, int64_t stride,
+                                                 int nRHS) const;
+template void Solver::solveLtUpTo<double>(SolveCtx<double>& slvCtx, const double* matData,
+                                          int64_t spanIndex, double* vecData, int64_t stride,
+                                          int nRHS) const;
+template void Solver::solveLtUpTo<float>(SolveCtx<float>& slvCtx, const float* matData,
+                                         int64_t spanIndex, float* vecData, int64_t stride,
+                                         int nRHS) const;
+template void Solver::solveLtUpTo<vector<double*>>(SolveCtx<vector<double*>>& slvCtx,
+                                                   const vector<double*>* matData,
+                                                   int64_t spanIndex, vector<double*>* vecData,
+                                                   int64_t stride, int nRHS) const;
+template void Solver::solveLtUpTo<vector<float*>>(SolveCtx<vector<float*>>& slvCtx,
+                                                  const vector<float*>* matData, int64_t spanIndex,
+                                                  vector<float*>* vecData, int64_t stride,
+                                                  int nRHS) const;
+template void Solver::solveLFrom<double>(SolveCtx<double>& slvCtx, const double* matData,
+                                         int64_t spanIndex, double* vecData, int64_t stride,
+                                         int nRHS) const;
+template void Solver::solveLFrom<float>(SolveCtx<float>& slvCtx, const float* matData,
+                                        int64_t spanIndex, float* vecData, int64_t stride,
+                                        int nRHS) const;
+template void Solver::solveLtFrom<double>(SolveCtx<double>& slvCtx, const double* matData,
+                                          int64_t spanIndex, double* vecData, int64_t stride,
+                                          int nRHS) const;
+template void Solver::solveLtFrom<float>(SolveCtx<float>& slvCtx, const float* matData,
+                                         int64_t spanIndex, float* vecData, int64_t stride,
+                                         int nRHS) const;
+template void Solver::addMvFrom<double>(SolveCtx<double>& slvCtx, const double* matData,
+                                        int64_t spanIndex, const double* inVecData,
+                                        int64_t inStride, double* outVecData, int64_t outStride,
+                                        int nRHS, double alpha) const;
+template void Solver::addMvFrom<float>(SolveCtx<float>& slvCtx, const float* matData,
+                                       int64_t spanIndex, const float* inVecData, int64_t inStride,
+                                       float* outVecData, int64_t outStride, int nRHS,
+                                       float alpha) const;
 
 void Solver::printStats() const {
   cout << "Matrix stats:" << endl;
