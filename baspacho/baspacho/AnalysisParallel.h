@@ -10,6 +10,7 @@
 #include <dispenso/parallel_for.h>
 #include <algorithm>
 #include <cstdint>
+#include <exception>
 
 namespace BaSpaCho {
 
@@ -47,6 +48,41 @@ void analysisParallelFor(int64_t begin, int64_t end, int64_t chunk, F&& f) {
   options.maxThreads = (uint32_t)std::min<int64_t>(numThreads, 1 << 30);
   dispenso::parallel_for(dispenso::makeChunkedRange(begin, end, chunk), std::forward<F>(f),
                          options);
+}
+
+// Calls f(0), ..., f(n - 1), each in its own task if allowed by analysisThreads(), else serially
+// in order. For few long tasks: parallel_for with as many chunks as items runs two items serially
+// (and n items on n - 1 threads)
+template <typename F>
+void analysisParallelTasks(int64_t n, F&& f) {
+  if (analysisThreads() <= 1 || n <= 1) {
+    for (int64_t i = 0; i < n; i++) {
+      f(i);
+    }
+    return;
+  }
+  dispenso::TaskSet taskSet(dispenso::globalThreadPool());
+  for (int64_t i = 1; i < n; i++) {
+    taskSet.schedule([&f, i]() { f(i); });
+  }
+  // the first exception is rethrown once all the tasks are over (the tasks use f, and a second
+  // exception thrown by the destructor of the task set while unwinding would terminate)
+  std::exception_ptr error;
+  try {
+    f(0);
+  } catch (...) {
+    error = std::current_exception();
+  }
+  try {
+    taskSet.wait();
+  } catch (...) {
+    if (!error) {
+      error = std::current_exception();
+    }
+  }
+  if (error) {
+    std::rethrow_exception(error);
+  }
 }
 
 }  // end namespace BaSpaCho
