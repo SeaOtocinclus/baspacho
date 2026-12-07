@@ -307,7 +307,7 @@ struct SimpleSolveCtx : CpuBaseSolveCtx<T> {
   virtual void assembleVecT(const T* C, int64_t ldc, int64_t chainColPtr,
                             int64_t numColItems) override {
     auto timer = sym.solveAssVTStat.instance();
-    T* A = tmpBuf.data();
+    T* A = this->tmpBufForRows(this->chainRows(chainColPtr, numColItems));
     const CoalescedBlockMatrixSkel& skel = sym.skel;
     const int64_t* chainRowsTillEnd = skel.chainRowsTillEnd.data() + chainColPtr;
     const int64_t* toSpan = skel.chainRowSpan.data() + chainColPtr;

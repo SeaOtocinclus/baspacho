@@ -67,6 +67,9 @@ struct SolveCtxBase {
 
   // as NumericCtxBase::finish
   virtual void finish() {}
+
+  // number of right-hand sides the context was created for
+  int numRHS = 0;
 };
 
 // (symbolic) context for factorization, constant indices (and GPU copies)
@@ -189,6 +192,10 @@ struct SolveCtx : SolveCtxBase {
     return false;
   }
 
+  // prepares temporary storage for blocks of up to `numRows` rows below a diagonal block (backends
+  // may also allocate it on demand, or up-front)
+  virtual void reserve(int64_t /* numRows */) {}
+
   virtual bool hasFragmentedOps() { return false; }
 
   virtual void fragmentedMV(const T* /*data*/, const T* /*x*/, int64_t /*spanBegin*/,
@@ -233,6 +240,7 @@ SolveCtxPtr<T> SymbolicCtx::createSolveCtx(int nRHS, const T* data) {
   SolveCtxBase* ctx = createSolveCtxForType(T_tIdx, nRHS, batchSize);
   SolveCtx<T>* typedCtx = dynamic_cast<SolveCtx<T>*>(ctx);
   BASPACHO_CHECK_NOTNULL(typedCtx);
+  typedCtx->numRHS = nRHS;
   return SolveCtxPtr<T>(typedCtx);
 }
 

@@ -80,6 +80,49 @@ class Solver {
   template <typename T>
   void factorUpTo(T* data, int64_t spanIndex, bool verbose = false) const;
 
+  /**
+   * Reusable context for solve operations with `nRHS` right-hand sides (`data` is only used to
+   * find the batch size of batched types). It holds the temporary buffers of the solve, allocated
+   * on first use, sized to the range of the factor actually solved (the largest block of rows
+   * below a diagonal block in that range), and kept for later calls. Every solve function below
+   * has an overload taking a context as first argument; the overloads without one create a
+   * temporary context. A context must not be used by two threads at the same time.
+   */
+  template <typename T>
+  SolveCtxPtr<T> createSolveCtx(int nRHS, const T* data) const {
+    return symCtx->createSolveCtx<T>(nRHS, data);
+  }
+
+  template <typename T>
+  void solve(SolveCtx<T>& slvCtx, const T* matData, T* vecData, int64_t stride, int nRHS) const;
+
+  template <typename T>
+  void solveL(SolveCtx<T>& slvCtx, const T* matData, T* vecData, int64_t stride, int nRHS) const;
+
+  template <typename T>
+  void solveLt(SolveCtx<T>& slvCtx, const T* matData, T* vecData, int64_t stride, int nRHS) const;
+
+  template <typename T>
+  void solveLUpTo(SolveCtx<T>& slvCtx, const T* data, int64_t spanIndex, T* vecData, int64_t stride,
+                  int nRHS) const;
+
+  template <typename T>
+  void solveLtUpTo(SolveCtx<T>& slvCtx, const T* data, int64_t spanIndex, T* vecData,
+                   int64_t stride, int nRHS) const;
+
+  template <typename T>
+  void solveLFrom(SolveCtx<T>& slvCtx, const T* data, int64_t spanIndex, T* vecData, int64_t stride,
+                  int nRHS) const;
+
+  template <typename T>
+  void solveLtFrom(SolveCtx<T>& slvCtx, const T* data, int64_t spanIndex, T* vecData,
+                   int64_t stride, int nRHS) const;
+
+  template <typename T>
+  void addMvFrom(SolveCtx<T>& slvCtx, const T* matData, int64_t spanIndex, const T* inVecData,
+                 int64_t inStride, T* outVecData, int64_t outStride, int nRHS,
+                 BaseType<T> alpha = 1.0) const;
+
   // apply partial solve (lower triangular), up to a given span
   template <typename T>
   void solveLUpTo(const T* data, int64_t spanIndex, T* vecData, int64_t stride, int nRHS) const;
@@ -163,6 +206,9 @@ class Solver {
   void internalFactorRange(T* data, int64_t startSpanIndex, int64_t endSpanIndex,
                            bool verbose = false) const;
 
+  // largest number of rows below the diagonal block of the lumps in [lumpBegin, lumpEnd)
+  int64_t maxRowsBelowDiag(int64_t lumpBegin, int64_t lumpEnd) const;
+
   template <typename T>
   void internalSolveLRange(SolveCtx<T>& slvCtx, const T* data, int64_t startSpanIndex,
                            int64_t endSpanIndex, T* vecData, int64_t stride, int nRHS) const;
@@ -181,6 +227,9 @@ class Solver {
   std::vector<SymElimCtxPtr> elimCtxs;
   std::vector<int64_t> startElimRowPtr;
   int64_t maxElimTempSize;
+  std::vector<int64_t> rowsBelowDiag;         // per lump
+  std::vector<int64_t> maxRowsBelowDiagUpTo;  // max over lumps < l
+  std::vector<int64_t> maxRowsBelowDiagFrom;  // max over lumps >= l
 };
 
 using SolverPtr = std::unique_ptr<Solver>;

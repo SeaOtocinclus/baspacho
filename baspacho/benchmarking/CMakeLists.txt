@@ -21,6 +21,9 @@ target_link_libraries (BAL_opt ${BASPACHO_LIBRARY} testing BAL_utils)
 add_executable(bench ${bench_sources})
 target_link_libraries (bench ${BASPACHO_LIBRARY} testing)
 
+add_executable(solve_context_bench SolveContextBench.cpp)
+target_link_libraries (solve_context_bench ${BASPACHO_LIBRARY} testing)
+
 if(HAVE_CHOLMOD)
   target_link_libraries (BAL_bench ${CHOLMOD_LIBRARIES})
   target_link_libraries (bench ${CHOLMOD_LIBRARIES})

@@ -611,7 +611,7 @@ struct BlasSolveCtx : CpuBaseSolveCtx<T> {
   virtual void assembleVecT(const T* C, int64_t ldc, /* int64_t nRHS, T* A, */
                             int64_t chainColPtr, int64_t numColItems) override {
     auto timer = sym.solveAssVTStat.instance();
-    T* A = tmpBuf.data();
+    T* A = this->tmpBufForRows(this->chainRows(chainColPtr, numColItems));
     const CoalescedBlockMatrixSkel& skel = sym.skel;
     const int64_t* chainRowsTillEnd = skel.chainRowsTillEnd.data() + chainColPtr;
     const int64_t* toSpan = skel.chainRowSpan.data() + chainColPtr;
@@ -1035,6 +1035,7 @@ struct BlasSolveCtx : CpuBaseSolveCtx<T> {
 
   using CpuBaseSolveCtx<T>::nRHS;
   using CpuBaseSolveCtx<T>::tmpBuf;
+  using CpuBaseSolveCtx<T>::tmpBufForRows;
 
   const BlasSymbolicCtx& sym;
 };
@@ -1077,7 +1078,7 @@ void BlasSolveCtx<double>::gemv(const double* data, int64_t offM, int64_t nRows,
                                 const double* A, int64_t offA, int64_t lda, double alpha) {
   auto timer = sym.solveGemvStat.instance();
   cblas_dgemm(CblasColMajor, CblasConjTrans, CblasNoTrans, nRHS, nRows, nCols, alpha, A + offA, lda,
-              data + offM, nCols, 0.0, tmpBuf.data(), nRHS);
+              data + offM, nCols, 0.0, tmpBufForRows(nRows), nRHS);
 }
 
 template <>
@@ -1085,7 +1086,7 @@ void BlasSolveCtx<float>::gemv(const float* data, int64_t offM, int64_t nRows, i
                                const float* A, int64_t offA, int64_t lda, float alpha) {
   auto timer = sym.solveGemvStat.instance();
   cblas_sgemm(CblasColMajor, CblasConjTrans, CblasNoTrans, nRHS, nRows, nCols, alpha, A + offA, lda,
-              data + offM, nCols, 0.0, tmpBuf.data(), nRHS);
+              data + offM, nCols, 0.0, tmpBufForRows(nRows), nRHS);
 }
 
 template <>
