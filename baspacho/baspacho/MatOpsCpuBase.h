@@ -13,6 +13,7 @@
 #include <vector>
 #include "baspacho/baspacho/AnalysisParallel.h"
 #include "baspacho/baspacho/MatOps.h"
+#include "baspacho/baspacho/MathUtils.h"
 #include "baspacho/baspacho/Utils.h"
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -203,6 +204,51 @@ struct CpuBaseNumericCtx : NumericCtx<T> {
     }
   }
 
+  virtual void setAsideFailedLumps() override { setAside = true; }
+
+  virtual void lumpStatus(const T* data, int64_t lumpsBegin, int64_t lumpsEnd,
+                          uint8_t* status) override {
+    // (the lumps this context eliminated without setting any aside need not be read again)
+    int64_t readBegin = lumpsBegin;
+    if (data == eliminatedData) {
+      readBegin = std::min(std::max(lumpsBegin, eliminatedLumpsEnd), lumpsEnd);
+    }
+    std::fill(status, status + (readBegin - lumpsBegin), uint8_t(LumpOk));
+    readLumpStatus(data, readBegin, lumpsEnd, status + (readBegin - lumpsBegin));
+  }
+
+  // status[l - lumpsBegin] = state of the lump l, for the lumps in [lumpsBegin, lumpsEnd)
+  virtual void readLumpStatus(const T* data, int64_t lumpsBegin, int64_t lumpsEnd,
+                              uint8_t* status) {
+    for (int64_t l = lumpsBegin; l < lumpsEnd; l++) {
+      status[l - lumpsBegin] = lumpStatusOf(sym.skel, data, l);
+    }
+  }
+
+  static inline uint8_t lumpStatusOf(const CoalescedBlockMatrixSkel& skel, const T* data,
+                                     int64_t lump) {
+    int64_t lumpSize = skel.lumpStart[lump + 1] - skel.lumpStart[lump];
+    return factoredDiagStatus(data + skel.chainData[skel.chainColPtr[lump]], lumpSize, lumpSize);
+  }
+
+  // To be called by `doElimination` after the lumps [lumpsBegin, lumpsEnd) of `data` were factored
+  // with `setAside`, telling if any was set aside: the leading lumps known to be eliminated are
+  // not read by `lumpStatus` (the report of a factorization where nothing fails costs nothing)
+  void eliminatedLumps(const T* data, int64_t lumpsBegin, int64_t lumpsEnd, bool anySetAside) {
+    if (!setAside) {
+      return;
+    }
+    if (lumpsBegin == 0) {
+      eliminatedData = data;
+      eliminatedLumpsEnd = 0;
+    }
+    if (data == eliminatedData && lumpsBegin == eliminatedLumpsEnd && !anySetAside) {
+      eliminatedLumpsEnd = lumpsEnd;
+    } else if (lumpsBegin < eliminatedLumpsEnd) {
+      eliminatedLumpsEnd = lumpsBegin;
+    }
+  }
+
   virtual void trsm(int64_t n, int64_t k, T* data, int64_t offA, int64_t offB) override {
     auto timer = sym.trsmStat.instance(sizeof(T), n, k);
 
@@ -234,20 +280,14 @@ struct CpuBaseNumericCtx : NumericCtx<T> {
   // helper for elimination, does
   // 1. potrf on diagonal block corresponding to a supernode (lump), and
   // 2. trsm on all rows below
-  static inline void factorLump(const CoalescedBlockMatrixSkel& skel, T* data, int64_t lump) {
+  // With `setAside`, a lump whose diagonal block is not positive definite or not finite is set
+  // aside (see NumericCtxBase::setAsideFailedLumps): its column becomes zero, and true is returned.
+  static inline bool factorLump(const CoalescedBlockMatrixSkel& skel, T* data, int64_t lump,
+                                bool setAside = false) {
     int64_t lumpStart = skel.lumpStart[lump];
     int64_t lumpSize = skel.lumpStart[lump + 1] - lumpStart;
     int64_t colStart = skel.chainColPtr[lump];
     int64_t dataPtr = skel.chainData[colStart];
-
-    // in-place lower diag cholesky dec on diagonal block
-    Eigen::Map<MatRMaj<T>> diagBlock(data + dataPtr, lumpSize, lumpSize);
-    {
-      Eigen::LLT<Eigen::Ref<MatRMaj<T>>> llt(diagBlock);
-      if (llt.info() != Eigen::Success) {
-        diagBlock.setConstant(std::numeric_limits<T>::quiet_NaN());  // see markFailedFactor
-      }
-    }
 
     int64_t gatheredStart = skel.boardColPtr[lump];
     int64_t gatheredEnd = skel.boardColPtr[lump + 1];
@@ -256,11 +296,29 @@ struct CpuBaseNumericCtx : NumericCtx<T> {
     int64_t belowDiagStart = skel.chainData[colStart + rowDataStart];
     int64_t numRows = skel.chainRowsTillEnd[colStart + rowDataEnd - 1] -
                       skel.chainRowsTillEnd[colStart + rowDataStart - 1];
-
     Eigen::Map<MatRMaj<T>> belowDiagBlock(data + belowDiagStart, numRows, lumpSize);
+
+    // in-place lower diag cholesky dec on diagonal block
+    Eigen::Map<MatRMaj<T>> diagBlock(data + dataPtr, lumpSize, lumpSize);
+    {
+      Eigen::LLT<Eigen::Ref<MatRMaj<T>>> llt(diagBlock);
+      if (setAside) {
+        // (Eigen's test of the pivots lets NaN through: the diagonal of the factor tells)
+        if (llt.info() != Eigen::Success ||
+            factoredDiagStatus(data + dataPtr, lumpSize, lumpSize) != 0) {
+          diagBlock.setZero();
+          belowDiagBlock.setZero();
+          return true;
+        }
+      } else if (llt.info() != Eigen::Success) {
+        diagBlock.setConstant(std::numeric_limits<T>::quiet_NaN());  // see markFailedFactor
+      }
+    }
+
     diagBlock.template triangularView<Eigen::Lower>()
         .transpose()
         .template solveInPlace<Eigen::OnTheRight>(belowDiagBlock);
+    return false;
   }
 
   static inline void factorSpan(const CoalescedBlockMatrixSkel& skel, T* data, int64_t span) {
@@ -473,7 +531,18 @@ struct CpuBaseNumericCtx : NumericCtx<T> {
   const CpuBaseSymbolicCtx& sym;
   std::vector<T> tempBuffer;
   std::vector<int64_t> spanToChainOffset;
+  bool setAside = false;  // see setAsideFailedLumps
+  // see eliminatedLumps: the lumps before `eliminatedLumpsEnd` of `eliminatedData` are factored
+  const T* eliminatedData = nullptr;
+  int64_t eliminatedLumpsEnd = 0;
 };
+
+// true for the diagonal block of a lump set aside by a checked factorization, which is solved by
+// writing zero (see NumericCtxBase::setAsideFailedLumps)
+template <typename T>
+inline bool isSetAside(const T* diagBlock) {
+  return diagBlock[0] == T(0);
+}
 
 template <typename T>
 struct CpuBaseSolveCtx : SolveCtx<T> {
